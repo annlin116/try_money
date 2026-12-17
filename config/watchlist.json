@@ -1,0 +1,23 @@
+{
+  "_說明": "追蹤名單。新增股票：在 stocks 加一筆，type 填 台股ETF/台股個股/美股ETF/美股個股，market 填 TWSE/TPEx/US（台股填錯也沒關係，程式會自動改試另一個市場）。股數、成本不要放這裡——這個檔案是公開的，持股只存在你自己的瀏覽器。",
+  "thresholds": {
+    "volume_confirm": 1.2,
+    "volume_burst": 1.5
+  },
+  "stocks": [
+    {"code": "006208", "name": "富邦台50", "market": "TWSE", "type": "台股ETF"},
+    {"code": "8021", "name": "尖點", "market": "TWSE", "type": "台股個股"},
+    {"code": "1815", "name": "富喬", "market": "TWSE", "type": "台股個股"},
+    {"code": "2303", "name": "聯電", "market": "TWSE", "type": "台股個股"},
+    {"code": "2330", "name": "台積電", "market": "TWSE", "type": "台股個股"},
+    {"code": "3037", "name": "欣興", "market": "TWSE", "type": "台股個股"},
+    {"code": "2327", "name": "國巨", "market": "TWSE", "type": "台股個股"},
+    {"code": "2337", "name": "旺宏", "market": "TWSE", "type": "台股個股"},
+    {"code": "2408", "name": "南亞科", "market": "TWSE", "type": "台股個股"},
+    {"code": "2454", "name": "聯發科", "market": "TWSE", "type": "台股個股"},
+    {"code": "2308", "name": "台達電", "market": "TWSE", "type": "台股個股"},
+    {"code": "VT", "name": "Vanguard Total World Stock ETF", "market": "US", "type": "美股ETF"},
+    {"code": "MU", "name": "美光 Micron", "market": "US", "type": "美股個股"},
+    {"code": "NVDA", "name": "NVIDIA 輝達", "market": "US", "type": "美股個股"}
+  ]
+}

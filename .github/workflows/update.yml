@@ -1,0 +1,48 @@
+name: 更新看盤資料
+
+on:
+  schedule:
+    # GitHub 排程用 UTC，而且尖峰時常延遲 5～30 分鐘，所以提早 15 分鐘排。
+    - cron: "45 2 * * 1-5"    # 台北 10:45，週一至週五（盤中版）
+    - cron: "45 13 * * 0-4"   # 台北 21:45，週日至週四（夜間版，收盤後籌碼已公布）
+  workflow_dispatch: {}        # 可在 GitHub 手動按「Run workflow」
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安裝套件
+        run: pip install -r requirements.txt
+
+      - name: 單元測試（指標手算核對）
+        run: python -m pytest -q tests
+
+      - name: 資料來源自我檢查
+        run: python -m pipeline.build --selftest
+        continue-on-error: true
+
+      - name: 抓資料與計算指標
+        run: python -m pipeline.build
+
+      - name: 存回 repo（GitHub Pages 會自動更新）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data cache
+          git diff --cached --quiet || git commit -m "data: $(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M')"
+          git push
