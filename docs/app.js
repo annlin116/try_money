@@ -1,126 +1,247 @@
 "use strict";
-/* 看盤前端：讀 data/watch.json，持股只存在 localStorage。 */
+/* 看盤前端：讀 data/watch.json；總評由 rules.js 的固定規則產生；持股只存在 localStorage。 */
 
-const GROUPS = ["台股ETF", "台股個股", "美股ETF", "美股個股"];
 const NA = '<span class="muted">資料不足</span>';
 const HKEY = "holdings_v1";
 let DATA = null;
-let chart = null;
+const charts = new Map();
+const open = new Set();
+let filter = "all";
+let sortBy = "default";
+let showAllAdvice = false;
 
 /* ---------- 小工具 ---------- */
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isNum = (n) => typeof n === "number" && isFinite(n);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
+};
 function fmt(n, d = 2) {
   if (!isNum(n)) return NA;
   return n.toLocaleString("zh-TW", { minimumFractionDigits: d, maximumFractionDigits: d });
 }
-function fmtPct(n, d = 1) {
+function fmtPct(n, d = 2) {
   if (!isNum(n)) return NA;
   return `${n > 0 ? "+" : ""}${n.toFixed(d)}%`;
 }
 const dirCls = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "up" : "down");
-function priceDigits(s) {
-  const c = s.ind && s.ind.close;
-  if (s.market === "US") return 2;
-  return isNum(c) && c >= 1000 ? 0 : 2;
-}
-function dataLabel(s) {
-  if (!s.data_date) return "無資料";
-  if (s.data_kind === "盤中") {
-    const t = s.data_time ? s.data_time.slice(11, 16) : "";
-    return `${s.data_date} ${t} 盤中${s.market === "US" ? "（美東）" : ""}`;
-  }
-  return `${s.data_date} 收盤`;
-}
+const arrow = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "↗" : "↘");
+const digits = (s) => Rules.digits(s);
+const mktLabel = (s) => (s.market === "US" ? "美股" : s.market === "TPEx" ? "台股上櫃" : "台股上市");
+const loadH = () => store.get(HKEY, {});
+const th = () => ({ volume_confirm: DATA.thresholds.volume_confirm, volume_burst: parseFloat(store.get("burst", DATA.thresholds.volume_burst)) });
+const holds = (code) => { const h = loadH()[code]; return !!(h && isNum(h.shares) && h.shares > 0); };
 
-/* ---------- 持股（本機） ---------- */
-function loadH() {
-  try { return JSON.parse(localStorage.getItem(HKEY) || "{}"); } catch { return {}; }
-}
-function saveH(h) {
-  try { localStorage.setItem(HKEY, JSON.stringify(h)); } catch { alert("這個瀏覽器不允許儲存（可能是無痕模式）"); }
+function dataLabel(s, short) {
+  if (!s.data_date) return "無資料";
+  const d = short ? s.data_date.slice(5).replace("-", "/") : s.data_date;
+  if (s.data_kind === "盤中") return `${d} ${s.data_time ? s.data_time.slice(11, 16) : ""} 盤中`;
+  return `${d} 收盤`;
 }
 
 /* ---------- 主題 ---------- */
 function applyTheme(t) {
-  const theme = t || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const theme = t || "dark";
   document.documentElement.dataset.theme = theme;
-  document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#111214" : "#f6f6f4";
-  if (chart) drawChart(currentCode());
+  document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#0e0f11" : "#f4f3ef";
+  for (const code of open) drawChart(code);
 }
 $("#btn-theme").onclick = () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  try { localStorage.setItem("theme", next); } catch {}
+  store.set("theme", next);
   applyTheme(next);
 };
-applyTheme((() => { try { return localStorage.getItem("theme"); } catch { return null; } })());
+applyTheme(store.get("theme", "dark"));
 
-/* ---------- 列表 ---------- */
-function chips(s) {
-  const i = s.ind;
-  if (!i) return `<div class="chips"><span class="chip">資料不足</span></div>`;
-  const out = [];
-  const ml = i.month_line;
-  if (ml) {
-    const tag = ml.just_reclaimed ? "剛站回月線" : ml.just_broke ? "剛跌破月線" : ml.above ? "站上月線" : "月線下";
-    out.push(`<span class="chip ${ml.above ? "up" : "down"}">${tag} ${fmtPct(ml.dist_pct)}</span>`);
-  } else out.push(`<span class="chip">月線 資料不足</span>`);
-  if (i.ma && i.ma.state) {
-    const t = i.ma.just_turned_bull ? "剛轉多頭排列" : i.ma.state;
-    out.push(`<span class="chip ${i.ma.state === "多頭排列" ? "up" : i.ma.state === "空頭排列" ? "down" : ""}">${t}</span>`);
-  }
-  if (isNum(i.volume_ratio)) {
-    const partial = s.volume_partial ? "（盤中累計）" : "";
-    const c = i.volume_flag === "爆大量" ? "warn" : "";
-    out.push(`<span class="chip ${c}">量比 ${i.volume_ratio.toFixed(2)}${i.volume_flag === "爆大量" && !partial ? " 爆大量" : ""}${partial}</span>`);
-  }
-  if (isNum(i.rsi14)) {
-    const c = i.rsi14 > 75 ? "warn" : "";
-    out.push(`<span class="chip ${c}">RSI ${i.rsi14.toFixed(0)} ${i.rsi_label}</span>`);
-  }
-  if (isNum(i.atr_pct)) out.push(`<span class="chip">ATR ${i.atr_pct.toFixed(1)}%</span>`);
-  return `<div class="chips">${out.join("")}</div>`;
+/* ---------- 今日操作建議 ---------- */
+function renderAdvice() {
+  const T = th(), H = loadH();
+  const stocks = DATA.stocks.filter((s) => s.ind);
+  const ov = Rules.overview(stocks, H, T);
+  const items = stocks.map((s) => ({ s, a: Rules.advise(s, H[s.code], T) }));
+  const rank = { 賣出: 0, 減碼: 1, 買進: 2, 加碼: 2, 持有: 3, 觀望: 4 };
+  items.sort((x, y) => rank[x.a.action] - rank[y.a.action]); // 需要動作的排前面，同級維持名單順序
+  const chipDates = [...new Set(stocks.map((s) => s.chips && s.chips.date).filter(Boolean))].sort();
+  const twDate = stocks.filter((s) => s.market !== "US").map((s) => s.data_date).sort().pop();
+  const usDate = stocks.filter((s) => s.market === "US").map((s) => s.data_date).sort().pop();
+  const shown = showAllAdvice ? items : items.slice(0, 5);
+  const g = DATA.generated_at;
+  $("#advice").hidden = false;
+  $("#advice").innerHTML = `
+    <h2><span class="ico">✦</span>今日操作建議</h2>
+    <p class="sub xs muted">固定規則產生・技術面＋籌碼面（股癌話題尚未加入）</p>
+    <p class="xs muted" style="margin:6px 0 0">${g.slice(5, 10).replace("-", "/")} ${g.slice(11, 16)} 產生・行情 台股 ${esc(twDate || "—")}${usDate ? `、美股 ${esc(usDate)}` : ""}・籌碼資料 ${esc(chipDates.pop() || "—")}</p>
+    <div class="overview">${esc(ov.text)}</div>
+    ${shown.map(({ s, a }) => adviceCard(s, a)).join("")}
+    ${items.length > 5 ? `<button class="more" id="btn-more">${showAllAdvice ? "收合" : `展開其餘 ${items.length - 5} 檔`}</button>` : ""}`;
+  const more = $("#btn-more");
+  if (more) more.onclick = () => { showAllAdvice = !showAllAdvice; renderAdvice(); };
+  $("#advice").querySelectorAll(".adv").forEach((el) => (el.onclick = () => openCard(el.dataset.code)));
+}
+
+function adviceCard(s, a) {
+  return `<div class="adv" data-code="${esc(s.code)}">
+    <div class="adv-head"><span class="act act-${a.action}">${a.action}</span>
+      <span class="adv-name">${esc(s.name)}</span><span class="adv-code">${esc(s.code)}</span>
+      <span class="adv-meta">${a.holding ? "持有" : "追蹤"}・信心${a.confidence}</span></div>
+    <p>${esc(a.reason)}</p>
+    ${a.warnings.map((w) => `<div class="w">⚠ ${esc(w)}</div>`).join("")}
+    ${a.trigger || a.invalidate ? `<p class="when">${a.trigger ? `觸發：${esc(a.trigger)}` : ""}${a.trigger && a.invalidate ? "；" : ""}${a.invalidate ? esc(a.invalidate) : ""}</p>` : ""}
+  </div>`;
+}
+
+/* ---------- 今日訊號 ---------- */
+function renderSignals() {
+  const T = th();
+  const rows = DATA.stocks.map((s) => ({ s, t: Rules.signalTags(s, T) })).filter((x) => x.t.length);
+  $("#signals").hidden = !rows.length;
+  if (!rows.length) return;
+  $("#signals").innerHTML = `<h2>今日訊號</h2>` + rows.map(({ s, t }) => {
+    const i = s.ind, d = digits(s);
+    return `<div class="sig" data-code="${esc(s.code)}">
+      <div class="sig-l"><span class="sig-name">${esc(s.name)}</span><span class="sig-code">${esc(s.code)}</span>
+        <div class="tags">${t.map((x) => `<span class="tag ${x.cls}">${esc(x.text)}</span>`).join("")}</div></div>
+      <div class="sig-r"><span class="${dirCls(i.change_pct)}">${fmt(i.close, d === 0 ? 1 : d)}</span>
+        <div class="chg ${dirCls(i.change_pct)}">${fmtPct(i.change_pct)}</div></div></div>`;
+  }).join("");
+  $("#signals").querySelectorAll(".sig").forEach((el) => (el.onclick = () => openCard(el.dataset.code)));
+}
+
+/* ---------- 名單 ---------- */
+function visibleStocks() {
+  let list = DATA.stocks.slice();
+  if (filter === "hold") list = list.filter((s) => holds(s.code));
+  if (filter === "track") list = list.filter((s) => !holds(s.code));
+  if (filter === "tw") list = list.filter((s) => s.market !== "US");
+  if (filter === "us") list = list.filter((s) => s.market === "US");
+  const key = {
+    chg: (s) => s.ind && s.ind.change_pct,
+    dist: (s) => s.ind && s.ind.month_line && s.ind.month_line.dist_pct,
+    chips: (s) => s.chips && s.chips.total,
+    vol: (s) => s.ind && s.ind.volume_ratio,
+  }[sortBy];
+  if (key) list.sort((a, b) => (isNum(key(b)) ? key(b) : -1e9) - (isNum(key(a)) ? key(a) : -1e9));
+  return list;
 }
 
 function renderList() {
-  const el = $("#list");
-  if (!DATA) return;
-  const by = {};
-  for (const s of DATA.stocks) (by[s.type] ||= []).push(s);
-  let html = "";
-  for (const g of GROUPS) {
-    if (!by[g]) continue;
-    html += `<div class="group-title">${g}</div>`;
-    for (const s of by[g]) {
-      const i = s.ind;
-      const d = priceDigits(s);
-      html += `<button class="card" data-code="${esc(s.code)}">
-        <div class="c-top">
-          <div class="c-name"><span class="code">${esc(s.code)}</span>${esc(s.name)}</div>
-          <div class="c-price">${i ? fmt(i.close, d) : NA}<span class="chg ${dirCls(i && i.change_pct)}">${i ? fmtPct(i.change_pct, 2) : ""}</span></div>
-        </div>
-        ${chips(s)}
-        <div class="c-meta">資料：${esc(dataLabel(s))}${s.source ? "・" + esc(s.source) : ""}</div>
-        ${s.error ? `<div class="err">⚠ ${esc(s.error)}</div>` : ""}
-      </button>`;
-    }
+  for (const [, c] of charts) c.remove();
+  charts.clear();
+  const T = th(), H = loadH();
+  const list = visibleStocks();
+  $("#list-title").textContent = `追蹤名單（${DATA.stocks.length}）`;
+  if (!list.length) {
+    $("#list").innerHTML = `<div class="empty">${filter === "hold" ? "還沒有填持股。點開任一檔，在「我的持股」按編輯填股數和成本。" : "沒有符合的股票"}</div>`;
+    return;
   }
-  el.innerHTML = html;
-  el.querySelectorAll(".card").forEach((b) => (b.onclick = () => { cameFromList = true; location.hash = "s/" + b.dataset.code; }));
+  $("#list").innerHTML = list.map((s) => stockCard(s, Rules.advise(s, H[s.code], T), T)).join("");
+  $("#list").querySelectorAll(".card").forEach((el) => {
+    const code = el.dataset.code;
+    el.querySelector(".card-sum").onclick = () => toggle(code);
+    el.querySelector(".chev").onclick = () => toggle(code);
+    if (open.has(code)) fillBody(code);
+  });
 }
 
-function renderHeader() {
-  const g = DATA.generated_at;
-  $("#gen").textContent = `頁面資料產生於 ${g.slice(0, 10)} ${g.slice(11, 16)}（台北時間）・各股行情時點見卡片`;
-  const bad = DATA.status.filter((x) => !x.ok);
-  $("#status").innerHTML = bad.length
-    ? `<div class="banner">⚠ 部分資料沒抓到：${bad.map((x) => `${esc(x.source)}（${esc(x.detail)}）`).join("；")}。沒抓到的股票顯示上次成功的資料或「資料不足」，下次排程會再試。</div>`
-    : "";
+function stockCard(s, a, T) {
+  const i = s.ind, d = digits(s);
+  const ml = i && i.month_line;
+  const c = s.chips;
+  const badges = [];
+  if (s.type.includes("ETF")) badges.push(`<span class="badge">ETF</span>`);
+  if (i) badges.push(`<span class="act act-${a.action}">${a.action}</span>`);
+  if (holds(s.code)) badges.push(`<span class="badge">持股</span>`);
+  const tags = Rules.signalTags(s, T).map((x) => `<span class="tag ${x.cls}">${esc(x.text)}</span>`).join("");
+  let chipTxt = "";
+  if (c && !c.applicable) chipTxt = `<span>籌碼面不適用</span>`;
+  else if (c && isNum(c.total)) chipTxt = `<span>籌碼 <b>+${c.total}/30</b>${c.capped ? "（封頂）" : ""}${(c.insufficient || []).length ? `・缺 ${c.insufficient.length} 項` : ""}</span>`;
+  else if (c) chipTxt = `<span>籌碼 資料不足</span>`;
+  const prevClose = i && s.bars.length >= 2 ? s.bars[s.bars.length - 2].close : null;
+  const absChg = i && isNum(prevClose) ? i.close - prevClose : null;
+  return `<div class="card" data-code="${esc(s.code)}" id="card-${esc(s.code)}">
+    <div class="card-sum">
+      <div class="card-l">
+        <div class="card-title"><span class="card-name">${esc(s.name)}</span><span class="card-code">${esc(s.code)}</span><span class="mkt">${mktLabel(s)}</span></div>
+        <div class="card-badges">${badges.join("")}</div>
+        <div class="card-line">${ml ? `<span>月線 <b class="${dirCls(ml.dist_pct)}">${fmtPct(ml.dist_pct)}</b></span>` : `<span>月線 ${NA}</span>`}${chipTxt}</div>
+        ${tags ? `<div class="tags">${tags}</div>` : ""}
+        ${s.error ? `<div class="err">⚠ ${esc(s.error)}</div>` : ""}
+      </div>
+      <div class="card-r">
+        <div class="price ${dirCls(i && i.change_pct)}">${i ? fmt(i.close, d) : NA}</div>
+        <div class="chg ${dirCls(absChg)}">${i ? `${arrow(absChg)}${isNum(absChg) ? (absChg > 0 ? "+" : "") + absChg.toFixed(2) : ""} ${fmtPct(i.change_pct)}` : ""}</div>
+        <div class="date">${esc(dataLabel(s, true))}</div>
+      </div>
+    </div>
+    <div class="chev">${open.has(s.code) ? "︿" : "﹀"}</div>
+    <div class="card-body" ${open.has(s.code) ? "" : "hidden"}></div>
+  </div>`;
 }
 
-/* ---------- 個股頁 ---------- */
-const currentCode = () => (location.hash.startsWith("#s/") ? decodeURIComponent(location.hash.slice(3)) : null);
+function toggle(code) {
+  if (open.has(code)) {
+    open.delete(code);
+    const c = charts.get(code); if (c) { c.remove(); charts.delete(code); }
+  } else open.add(code);
+  const el = document.getElementById("card-" + code);
+  el.querySelector(".card-body").hidden = !open.has(code);
+  el.querySelector(".chev").textContent = open.has(code) ? "︿" : "﹀";
+  if (open.has(code)) fillBody(code);
+}
+
+function openCard(code) {
+  if (!visibleStocks().some((s) => s.code === code)) {
+    filter = "all";
+    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("on", b.dataset.f === "all"));
+    renderList();
+  }
+  if (!open.has(code)) toggle(code);
+  document.getElementById("card-" + code).scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+/* ---------- 展開內容 ---------- */
+function fillBody(code) {
+  const s = DATA.stocks.find((x) => x.code === code);
+  const el = document.getElementById("card-" + code).querySelector(".card-body");
+  const H = loadH(), h = H[code] || {};
+  const a = Rules.advise(s, H[code], th());
+  const i = s.ind, d = digits(s);
+  const ml = i && i.month_line, ma = i && i.ma, sr = i && i.sr;
+  const last = s.bars.length ? s.bars[s.bars.length - 1] : null;
+  const avg20 = i && isNum(i.volume_ratio) && i.volume_ratio > 0 && last ? last.volume / i.volume_ratio : null;
+  const u = s.volume_unit || "";
+  el.innerHTML = `
+    <div class="legend"><span>K 線</span><span class="lg ma5">5 日</span><span class="lg ma10">10 日</span><span class="lg ma20">20 日（月線）</span><span class="lg sr">支撐／壓力</span></div>
+    <div class="chart" id="chart-${esc(code)}"></div>
+    <div class="chart-note">${sr ? `支撐／壓力為近 ${sr.days} 個交易日的最低／最高價（支撐 ${fmt(sr.support, d)}・壓力 ${fmt(sr.resistance, d)}）；下方為成交量。` : ""}</div>
+    <div class="grid2">
+      <div><div class="k">月線（20 日均價）</div><div class="v">${ml ? fmt(ml.ma20, d) : NA}</div></div>
+      <div><div class="k">距月線</div><div class="v ${ml ? dirCls(ml.dist_pct) : ""}">${ml ? fmtPct(ml.dist_pct) + (ml.just_reclaimed ? " 剛站回" : ml.just_broke ? " 剛跌破" : "") : NA}</div></div>
+      <div><div class="k">成交量${s.volume_partial ? "（盤中累計）" : ""}</div><div class="v">${last ? fmt(last.volume, 0) + " " + u : NA}</div></div>
+      <div><div class="k">20 日均量／量比</div><div class="v">${isNum(avg20) ? `${fmt(avg20, 0)} ${u}・${i.volume_ratio.toFixed(2)} 倍` : NA}</div></div>
+      <div><div class="k">均線排列</div><div class="v">${ma && ma.state ? ma.state + (ma.just_turned_bull ? "（剛轉強）" : "") : NA}</div></div>
+      <div><div class="k">RSI(14)</div><div class="v">${i && isNum(i.rsi14) ? `${i.rsi14.toFixed(1)}・${i.rsi_label}` : NA}</div></div>
+      <div><div class="k">近 5 日</div><div class="v ${dirCls(i && i.chg5_pct)}">${i ? fmtPct(i.chg5_pct, 1) : NA}</div></div>
+      <div><div class="k">近 20 日</div><div class="v ${dirCls(i && i.chg20_pct)}">${i ? fmtPct(i.chg20_pct, 1) : NA}</div></div>
+    </div>
+    ${checksBox(a)}
+    ${chipBox(s)}
+    ${atrBox(s, h)}
+    ${holdingBox(s, h)}
+    <div class="meta-row"><span>資料 ${esc(dataLabel(s))}・${esc(s.source || "")}</span></div>`;
+  wireHolding(code);
+  drawChart(code);
+}
+
+function checksBox(a) {
+  if (!a.checks.length) return "";
+  return `<div class="box"><h3>總評：<span class="act act-${a.action}">${a.action}</span> <span class="xs muted">信心${a.confidence}・買進標準 ${a.passed}/${a.total}</span></h3>
+    <ul class="checks">${a.checks.map((c) => `<li class="${c.ok ? "ok" : "no"}">${c.ok ? "✓" : "✗"} ${esc(c.label)}${c.ok ? "" : `<span class="xs">（${esc(c.miss)}）</span>`}</li>`).join("")}</ul>
+    ${a.trigger ? `<p class="xs muted" style="margin:6px 0 0">觸發：${esc(a.trigger)}</p>` : ""}
+    ${a.invalidate ? `<p class="xs muted" style="margin:2px 0 0">${esc(a.invalidate)}</p>` : ""}</div>`;
+}
 
 function smaSeries(bars, n) {
   const out = [];
@@ -135,22 +256,25 @@ function smaSeries(bars, n) {
 
 function drawChart(code) {
   const s = DATA && DATA.stocks.find((x) => x.code === code);
-  const box = $("#chart");
-  if (chart) { chart.remove(); chart = null; }
+  const box = document.getElementById("chart-" + code);
+  if (!box) return;
+  const old = charts.get(code); if (old) { old.remove(); charts.delete(code); }
   if (!s || !s.bars.length) { box.innerHTML = `<div class="empty">資料不足，無法畫 K 線</div>`; return; }
   box.innerHTML = "";
   const css = getComputedStyle(document.documentElement);
   const v = (k) => css.getPropertyValue(k).trim();
-  chart = LightweightCharts.createChart(box, {
+  const chart = LightweightCharts.createChart(box, {
     autoSize: true,
-    layout: { background: { color: v("--card") }, textColor: v("--muted"), fontSize: 11 },
+    layout: { background: { color: v("--card2") }, textColor: v("--muted"), fontSize: 11 },
     grid: { vertLines: { color: v("--line") }, horzLines: { color: v("--line") } },
     rightPriceScale: { borderColor: v("--line") },
     timeScale: { borderColor: v("--line"), rightOffset: 3 },
     localization: { locale: "zh-TW" },
+    handleScroll: { vertTouchDrag: false },
   });
+  charts.set(code, chart);
   const up = v("--up"), down = v("--down");
-  const prec = priceDigits(s);
+  const prec = digits(s);
   const candles = chart.addCandlestickSeries({
     upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down,
     priceFormat: { type: "price", precision: prec, minMove: prec === 0 ? 1 : 0.01 },
@@ -159,10 +283,7 @@ function drawChart(code) {
   const vol = chart.addHistogramSeries({ priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
   chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
   candles.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.24 } });
-  vol.setData(s.bars.map((b, i) => ({
-    time: b.date, value: b.volume,
-    color: (i && b.close < s.bars[i - 1].close ? down : up) + "66",
-  })));
+  vol.setData(s.bars.map((b, i) => ({ time: b.date, value: b.volume, color: (i && b.close < s.bars[i - 1].close ? down : up) + "66" })));
   for (const [n, color] of [[5, "#e0a100"], [10, "#3a8bd9"], [20, "#b04fd1"]]) {
     const ma = chart.addLineSeries({ color, lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     ma.setData(smaSeries(s.bars, n));
@@ -175,37 +296,56 @@ function drawChart(code) {
   chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, s.bars.length - 75), to: s.bars.length + 2 });
 }
 
+function chipBox(s) {
+  const c = s.chips;
+  if (!c) return "";
+  if (!c.applicable) return `<div class="box"><h3>籌碼面</h3><p class="sm muted" style="margin:0">${esc(c.reason || "籌碼面不適用")}，不扣分；總評只看技術面。</p></div>`;
+  if (!isNum(c.total) && !c.components) return `<div class="box"><h3>籌碼面（滿分 +30）</h3><p style="margin:0">${NA}${c.note ? `：${esc(c.note)}` : ""}</p></div>`;
+  const rows = c.components.map((x) => {
+    const dateNote = x.date && x.date.length === 10 && x.date !== c.date ? `<span class="muted">（資料日 ${esc(x.date)}）</span>` : "";
+    const flags = (x.flags || []).map((f) => `<div class="xs warn">${esc(f)}</div>`).join("");
+    const rule = x.rule && x.score ? `${esc(x.rule)}：` : "";
+    return `<div class="chip-row ${x.insufficient ? "na" : ""}">
+      <div class="chip-head"><span>${esc(x.name)}</span><span class="chip-score ${x.score ? "up" : "muted"}">${x.insufficient ? "資料不足" : `+${x.score}`} / ${x.max}</span></div>
+      <div class="xs muted">${rule}${esc(x.evidence || "")} ${dateNote}</div>${flags}</div>`;
+  }).join("");
+  const t = c.trap || {};
+  const dtLine = isNum(t.daytrade_ratio) ? `當沖比 ${t.daytrade_ratio.toFixed(1)}%${t.level ? `（${t.level}）` : ""}` : "當沖比 資料不足";
+  const warns = (c.warnings || []).filter((w) => !w.startsWith("當沖比")).map((w) => `<div class="alert">${esc(w)}</div>`).join("");
+  return `<div class="box"><h3>籌碼面（滿分 +30）</h3>
+    <div class="chip-total">${isNum(c.total) ? `<span class="big2 ${c.total >= 15 ? "up" : ""}">+${c.total}</span><span class="muted"> / 30</span>` : `<span class="big2 muted">資料不足</span>`}
+      ${c.capped ? `<span class="xs warn">　原始 +${c.raw_total}，因假偏多封頂</span>` : ""}</div>
+    <div class="xs muted">籌碼資料日 ${esc(c.date)}（前一交易日收盤後公布，非盤中籌碼）・千張大戶為週資料</div>
+    ${rows}
+    <div class="chip-row"><div class="chip-head"><span>假偏多檢查</span><span class="${t.triggered ? "warn" : "muted"}">${t.triggered ? "觸發" : "未觸發"}</span></div>
+      <div class="xs muted">${dtLine}</div></div>
+    ${warns}</div>`;
+}
+
 function atrBox(s, h) {
   const i = s.ind;
-  if (!i || !isNum(i.atr14) || !isNum(i.close)) return `<div class="box"><h3>ATR 與停損停利</h3>${NA}</div>`;
-  const d = priceDigits(s);
-  const atr2 = i.atr14 * 2;
-  const hasCost = isNum(h.cost) && h.cost > 0;
-  const buy = hasCost ? h.cost : i.close;
-  const stop = buy - atr2, take = buy + atr2;
-  const trail = isNum(i.high_close_20) ? i.high_close_20 - atr2 : null;
+  if (!i || !isNum(i.atr14) || !isNum(i.close)) return `<div class="box"><h3>ATR 波動與停損停利</h3>${NA}</div>`;
+  const d = digits(s);
+  const lv = Rules.stopLevels(s, h);
   const alerts = [];
-  if (hasCost && i.close < stop) alerts.push(`<div class="alert bad">已跌破停損價 ${fmt(stop, d)}</div>`);
-  if (isNum(trail) && i.close < trail) alerts.push(`<div class="alert bad">已跌破移動停利線（試算）${fmt(trail, d)}</div>`);
-  if (hasCost && i.close >= take) alerts.push(`<div class="alert good">已到停利參考 ${fmt(take, d)}：可考慮分批停利，或把停損上移到成本</div>`);
+  if (lv.hasCost && i.close < lv.stop) alerts.push(`<div class="alert">已跌破停損價 ${fmt(lv.stop, d)}</div>`);
+  if (isNum(lv.trail) && i.close < lv.trail) alerts.push(`<div class="alert">現價已跌破移動停利線（試算）${fmt(lv.trail, d)}</div>`);
+  if (lv.hasCost && i.close >= lv.take) alerts.push(`<div class="alert good">已到停利參考 ${fmt(lv.take, d)}：可分批停利，或把停損上移到成本</div>`);
   let volNote = "";
   if (isNum(i.atr_pct_rank60)) {
     const r = i.atr_pct_rank60;
-    if (r >= 80) volNote = `波動處於近 60 日偏高區（百分位 ${r.toFixed(0)}）：正常震盪大、停損距離放寬，部位宜縮小。`;
+    if (r >= 80) volNote = `目前波動在近 60 日偏高（百分位 ${r.toFixed(0)}）：正常震盪大、停損距離放寬，部位宜縮小。`;
     else if (r <= 25 && isNum(i.volume_ratio) && i.volume_ratio >= DATA.thresholds.volume_confirm && !s.volume_partial)
-      volNote = `波動處於近 60 日低檔（百分位 ${r.toFixed(0)}）且量能放大：可能是突破前兆。`;
+      volNote = `波動在近 60 日低檔（百分位 ${r.toFixed(0)}）且量能放大：可能是突破前兆。`;
     else volNote = `ATR% 位於近 60 日百分位 ${r.toFixed(0)}。`;
   }
-  return `<div class="box"><h3>ATR 與停損停利</h3>
+  return `<div class="box"><h3>ATR 波動 <span class="xs muted">ATR(14) ${fmt(i.atr14, d === 0 ? 1 : 2)}・ATR% ${fmt(i.atr_pct, 2)}%・2×ATR ${fmt(lv.atr2, d === 0 ? 1 : 2)}（${fmt((lv.atr2 / i.close) * 100, 1)}%）</span></h3>
     <dl class="kv">
-      <dt>ATR(14)</dt><dd>${fmt(i.atr14, d === 0 ? 1 : 2)}</dd>
-      <dt>ATR%</dt><dd>${fmt(i.atr_pct, 2)}%</dd>
-      <dt>2×ATR 距離</dt><dd>${fmt(atr2, d === 0 ? 1 : 2)}（${fmt((atr2 / i.close) * 100, 1)}%）</dd>
-      <dt>${hasCost ? "停損價（以成本計）" : "參考停損（以最新價試算）"}</dt><dd class="down">${fmt(stop, d)}</dd>
-      <dt>${hasCost ? "停利參考（以成本計）" : "參考停利（以最新價試算）"}</dt><dd class="up">${fmt(take, d)}</dd>
-      <dt>移動停利線（試算）</dt><dd>${isNum(trail) ? fmt(trail, d) : NA}</dd>
+      <dt>${lv.hasCost ? "停損價（成本−2×ATR）" : "參考停損（最新價−2×ATR）"}</dt><dd class="down">${fmt(lv.stop, d)}</dd>
+      <dt>${lv.hasCost ? "停利參考（成本＋2×ATR）" : "參考停利（最新價＋2×ATR）"}</dt><dd class="up">${fmt(lv.take, d)}</dd>
+      <dt>移動停利線（近 20 日最高收盤−2×ATR）</dt><dd>${isNum(lv.trail) ? fmt(lv.trail, d) : NA}</dd>
     </dl>
-    <p class="small muted">停損＝買進價−2×ATR；停利參考＝買進價＋2×ATR。沒有進場紀錄，移動停利線以近 20 日最高收盤價−2×ATR 試算。ATR 只代表波動幅度，不代表方向。${volNote}</p>
+    <p class="xs muted" style="margin:6px 0 0">ATR 是波動幅度，不是方向。${volNote}</p>
     ${alerts.join("")}</div>`;
 }
 
@@ -213,87 +353,121 @@ function holdingBox(s, h) {
   const i = s.ind;
   let pl = "";
   if (isNum(h.shares) && h.shares > 0 && isNum(h.cost) && h.cost > 0 && i && isNum(i.close)) {
-    const mv = h.shares * i.close, pnl = (i.close - h.cost) * h.shares;
+    const pnl = (i.close - h.cost) * h.shares;
     const unit = s.market === "US" ? "USD" : "TWD";
-    pl = `<dl class="kv" style="margin-top:10px">
-      <dt>市值</dt><dd>${fmt(mv, 0)} ${unit}</dd>
-      <dt>未實現損益</dt><dd class="${dirCls(pnl)}">${fmt(pnl, 0)} ${unit}（${fmtPct((i.close / h.cost - 1) * 100, 2)}）</dd></dl>`;
+    pl = `<dl class="kv" style="margin-top:8px">
+      <dt>市值</dt><dd>${fmt(h.shares * i.close, 0)} ${unit}</dd>
+      <dt>未實現損益</dt><dd class="${dirCls(pnl)}">${fmt(pnl, 0)} ${unit}（${fmtPct((i.close / h.cost - 1) * 100)}）</dd></dl>`;
   }
-  return `<div class="box"><h3>我的持股（只存在這台裝置）</h3>
-    <div class="form-grid">
-      <label>股數<input id="h-shares" type="number" inputmode="decimal" min="0" value="${esc(h.shares ?? "")}" placeholder="未填＝純追蹤"></label>
-      <label>平均成本<input id="h-cost" type="number" inputmode="decimal" min="0" step="any" value="${esc(h.cost ?? "")}"></label>
-      <label class="full">關鍵字（股癌話題比對用，逗號分隔）<input id="h-kw" value="${esc(h.keywords ?? "")}" placeholder="例：記憶體, DRAM"></label>
-      <label class="full">備註<input id="h-note" value="${esc(h.note ?? "")}"></label>
-    </div>
-    <div class="row-end"><button id="h-clear" class="ghost">清除</button><button id="h-save">儲存</button></div>
-    ${pl}</div>`;
+  const kw = h.keywords ? `<div class="xs muted" style="margin-top:4px">關鍵字：${esc(h.keywords)}</div>` : "";
+  return `<div class="box"><div class="chip-head"><h3 style="margin:0">我的持股 <span class="xs muted">只存在這台裝置</span></h3>
+      <button class="ghost sm" data-edit="${esc(s.code)}">✎ 編輯</button></div>
+    ${isNum(h.shares) && h.shares > 0 ? `<div class="sm" style="margin-top:4px">${fmt(h.shares, 0)} 股・成本 ${isNum(h.cost) ? fmt(h.cost, 2) : "未填"}</div>` : `<div class="xs muted" style="margin-top:4px">未填＝純追蹤</div>`}
+    ${kw}${pl}
+    <div class="hold-form" hidden>
+      <div class="form-grid">
+        <label>股數<input data-k="shares" type="number" inputmode="decimal" min="0" value="${esc(h.shares ?? "")}"></label>
+        <label>平均成本<input data-k="cost" type="number" inputmode="decimal" min="0" step="any" value="${esc(h.cost ?? "")}"></label>
+        <label class="full">關鍵字（股癌話題比對用，逗號分隔）<input data-k="keywords" value="${esc(h.keywords ?? "")}" placeholder="例：記憶體, DRAM"></label>
+        <label class="full">備註<input data-k="note" value="${esc(h.note ?? "")}"></label>
+      </div>
+      <div class="row-end"><button class="ghost" data-clear>清除</button><button data-save>儲存</button></div>
+    </div></div>`;
 }
 
-function renderDetail(code) {
-  const s = DATA.stocks.find((x) => x.code === code);
-  if (!s) { location.hash = ""; return; }
-  const i = s.ind, d = priceDigits(s);
-  const H = loadH(), h = H[code] || {};
-  $("#d-title").textContent = `${s.code} ${s.name}`;
-  $("#d-quote").innerHTML = i
-    ? `<span class="big">${fmt(i.close, d)}</span> <span class="${dirCls(i.change_pct)}">${fmtPct(i.change_pct, 2)}</span>
-       <div class="small muted">資料：${esc(dataLabel(s))}・${esc(s.source || "")}</div>
-       ${s.error ? `<div class="err">⚠ ${esc(s.error)}</div>` : ""}`
-    : `<div class="empty">資料不足${s.error ? "：" + esc(s.error) : ""}</div>`;
-  const ml = i && i.month_line, ma = i && i.ma, sr = i && i.sr;
-  const unit = s.volume_unit || "";
-  const lastVol = s.bars.length ? s.bars[s.bars.length - 1].volume : null;
-  $("#d-body").innerHTML = `
-    <div class="box"><h3>技術面</h3><dl class="kv">
-      <dt>月線（20 日均線）</dt><dd>${ml ? fmt(ml.ma20, d) : NA}</dd>
-      <dt>距月線</dt><dd class="${ml ? dirCls(ml.dist_pct) : ""}">${ml ? fmtPct(ml.dist_pct, 2) + (ml.just_reclaimed ? "・剛站回" : ml.just_broke ? "・剛跌破" : "") : NA}</dd>
-      <dt>MA5 / MA10 / MA20</dt><dd>${ma ? `${fmt(ma.ma5, d)} / ${fmt(ma.ma10, d)} / ${fmt(ma.ma20, d)}` : NA}</dd>
-      <dt>均線排列</dt><dd>${ma && ma.state ? ma.state + (ma.just_turned_bull ? "（剛轉強）" : "") : NA}</dd>
-      <dt>成交量</dt><dd>${isNum(lastVol) ? fmt(lastVol, 0) + " " + unit + (s.volume_partial ? "（盤中累計）" : "") : NA}</dd>
-      <dt>量比（÷前 20 日均量）</dt><dd>${i && isNum(i.volume_ratio) ? i.volume_ratio.toFixed(2) + "・" + i.volume_flag : NA}</dd>
-      <dt>RSI(14)</dt><dd>${i && isNum(i.rsi14) ? i.rsi14.toFixed(1) + "・" + i.rsi_label : NA}</dd>
-      <dt>近 5 日 / 20 日</dt><dd>${i ? `<span class="${dirCls(i.chg5_pct)}">${fmtPct(i.chg5_pct)}</span> / <span class="${dirCls(i.chg20_pct)}">${fmtPct(i.chg20_pct)}</span>` : NA}</dd>
-      <dt>支撐 / 壓力</dt><dd>${sr ? `${fmt(sr.support, d)} / ${fmt(sr.resistance, d)}${sr.days < 60 ? `（僅 ${sr.days} 日）` : ""}` : NA}</dd>
-    </dl>${s.volume_partial ? `<p class="small muted">盤中量是累計到目前的量，量比會偏低，收盤後才準。</p>` : ""}</div>
-    ${atrBox(s, h)}
-    ${holdingBox(s, h)}
-    <p class="small muted" style="margin-top:14px">追蹤參考，非投資建議。</p>`;
-
-  const num = (id) => { const x = parseFloat($(id).value); return isFinite(x) ? x : null; };
-  $("#h-save").onclick = () => {
+function wireHolding(code) {
+  const card = document.getElementById("card-" + code);
+  const form = card.querySelector(".hold-form");
+  card.querySelector("[data-edit]").onclick = () => (form.hidden = !form.hidden);
+  const val = (k) => form.querySelector(`[data-k="${k}"]`).value.trim();
+  const num = (k) => { const x = parseFloat(val(k)); return isFinite(x) ? x : null; };
+  form.querySelector("[data-save]").onclick = () => {
     const all = loadH();
-    all[code] = { shares: num("#h-shares"), cost: num("#h-cost"), keywords: $("#h-kw").value.trim(), note: $("#h-note").value.trim() };
-    saveH(all); renderDetail(code);
+    all[code] = { shares: num("shares"), cost: num("cost"), keywords: val("keywords"), note: val("note") };
+    if (!store.set(HKEY, all)) alert("這個瀏覽器不允許儲存（可能是無痕模式）");
+    renderAll();
   };
-  $("#h-clear").onclick = () => { const all = loadH(); delete all[code]; saveH(all); renderDetail(code); };
-  drawChart(code);
+  form.querySelector("[data-clear]").onclick = () => { const all = loadH(); delete all[code]; store.set(HKEY, all); renderAll(); };
 }
 
-/* ---------- 路由 ---------- */
-function route() {
-  const code = currentCode();
-  const sheet = $("#detail");
-  if (code && DATA) {
-    sheet.hidden = false;
-    document.body.style.overflow = "hidden";
-    renderDetail(code);
-    sheet.scrollTop = 0;
-  } else {
-    sheet.hidden = true;
-    document.body.style.overflow = "";
-    if (chart) { chart.remove(); chart = null; }
-  }
+/* ---------- 評分標準 ---------- */
+function standardsText() {
+  const t = th(), r = DATA.chip_rules || {};
+  return [
+    ["一、技術面", [
+      "月線＝20 日均線；標示站上／跌破與距月線 %，剛站回、剛跌破特別標記。",
+      "均線 5／10／20 日：5>10>20 為多頭排列，反之空頭排列。",
+      `量比＝今日量 ÷ 前 20 日均量；≥${t.volume_confirm} 算量能確認，≥${t.volume_burst} 標爆大量。`,
+      "RSI(14)：50–70 健康；70 以上偏熱宜等回測；>75 過熱。",
+      `支撐／壓力：近 ${DATA.thresholds.sr_days ?? 10} 個交易日最低／最高價。`,
+    ]],
+    ["二、籌碼面（滿分 +30，只評台股個股）", [
+      "法人最高 +15：外資＋投信同日買超 +15；否則單一法人連買 3 天以上 +10；否則單一法人買超 +8。",
+      `融資減肥 +6：連續 5 日融資餘額累計減少 ${r.margin_drop_pct ?? 3}% 以上、至少 3 天減少，且同期股價橫盤或微漲（股價大跌造成的減少視為斷頭，不給分）。`,
+      "千張大戶 +4：千張以上大戶持股比例較前一週上升（週資料）。",
+      `空方撤退 +5：借券賣出餘額連續減少 2 天以上且累計降幅 ≥${r.sbl_drop_pct ?? 2}%。`,
+      `假偏多封頂：當沖比 >${r.daytrade_warn ?? 40}%（>${r.daytrade_strong ?? 50}% 強警戒）或疑似外資隔日沖時，籌碼總分最多 +${r.cap_score ?? 5}，並提醒隔天開高倒貨風險。`,
+      "ETF 與美股籌碼面不適用，不扣分。抓不到的項目顯示資料不足、給 0 分。",
+    ]],
+    ["三、總評規則（固定規則，非 AI 判斷）", [
+      "買進標準全部符合才給「買進」（持股中則為「加碼」）：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。",
+      "不符合時為「觀望」，並列出差哪幾項、要看到什麼才重新評估。",
+      "跌破月線的股票不會因為籌碼分高就變成買進。",
+      "持股中：跌破停損（成本−2×ATR）→ 賣出；跌破月線且跌破移動停利線 → 賣出；到停利參考或跌破移動停利線 → 減碼；跌破月線且空頭排列、或 RSI>75 → 減碼；其餘 → 持有。",
+      `失效價取近 ${DATA.thresholds.sr_days ?? 10} 日支撐與 2×ATR 停損的較高者。`,
+    ]],
+    ["四、ATR 停損停利", [
+      "停損＝買進價−2×ATR(14)；停利參考＝買進價＋2×ATR(14)；移動停利線＝近 20 日最高收盤價−2×ATR。",
+      "沒填成本時以最新價試算，標示「參考」。ATR 是波動幅度，不是方向。",
+    ]],
+  ];
 }
-window.addEventListener("hashchange", route);
-// 從列表點進來才用 history.back()；直接開個股連結時，返回只回列表、不離開網站
-let cameFromList = false;
-$("#btn-back").onclick = () => {
-  if (cameFromList) { cameFromList = false; history.back(); }
-  else location.hash = "";
-};
 
-/* ---------- 持股備份 ---------- */
+function renderStandards() {
+  const secs = standardsText();
+  $("#standards").innerHTML = `<h2><span class="ico">▤</span>評分標準（給朋友看）</h2>
+    <p class="sub xs muted">網站實際使用的規則</p>
+    ${secs.map(([h, items]) => `<h3>${esc(h)}</h3><ul>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`).join("")}
+    <div class="std-actions"><button id="btn-copy-std" class="pill-btn">⧉ 複製標準文字</button></div>
+    <p class="xs muted">只有規則，不含股數、成本或損益，可以直接傳給朋友。追蹤參考，非投資建議。</p>`;
+  $("#btn-copy-std").onclick = async () => {
+    const text = secs.map(([h, items]) => `${h}\n${items.map((x) => `・${x}`).join("\n")}`).join("\n\n") + "\n\n追蹤參考，非投資建議。";
+    try { await navigator.clipboard.writeText(text); $("#btn-copy-std").textContent = "✓ 已複製"; }
+    catch { prompt("複製下面的文字", text); }
+  };
+}
+
+/* ---------- 其他 ---------- */
+function renderHeader() {
+  const g = DATA.generated_at;
+  $("#gen").textContent = `資料產生於 ${g.slice(0, 10)} ${g.slice(11, 16)}（台北）・各股行情時點見卡片`;
+  const bad = DATA.status.filter((x) => !x.ok);
+  $("#status").innerHTML = bad.length
+    ? `<div class="banner">⚠ 部分資料沒抓到：${bad.map((x) => `${esc(x.source)}（${esc(x.detail)}）`).join("；")}。沒抓到的項目顯示上次成功的資料或「資料不足」，下次排程會再試。</div>`
+    : "";
+  // 新增股票：打開 GitHub 上的名單檔編輯頁
+  const owner = location.hostname.split(".")[0];
+  const repo = location.pathname.split("/").filter(Boolean)[0];
+  if (location.hostname.endsWith("github.io") && repo) {
+    $("#btn-add").href = `https://github.com/${owner}/${repo}/edit/main/config/watchlist.json`;
+    $("#btn-add").title = "在 GitHub 編輯名單，存檔後到 Actions 手動跑一次";
+  } else $("#btn-add").hidden = true;
+}
+
+function renderAll() {
+  renderAdvice();
+  renderSignals();
+  renderList();
+}
+
+document.querySelectorAll("#filters button").forEach((b) => (b.onclick = () => {
+  filter = b.dataset.f;
+  document.querySelectorAll("#filters button").forEach((x) => x.classList.toggle("on", x === b));
+  renderList();
+}));
+$("#sel-sort").onchange = (e) => { sortBy = e.target.value; renderList(); };
+$("#sel-burst").onchange = (e) => { store.set("burst", parseFloat(e.target.value)); renderStandards(); renderAll(); };
+
 $("#btn-holdings").onclick = () => {
   $("#holdings-json").value = JSON.stringify(loadH(), null, 1);
   $("#dlg-holdings").showModal();
@@ -302,12 +476,10 @@ $("#btn-import").onclick = () => {
   try {
     const obj = JSON.parse($("#holdings-json").value || "{}");
     if (typeof obj !== "object" || Array.isArray(obj)) throw new Error();
-    saveH(obj); alert("已匯入"); $("#dlg-holdings").close();
-    if (currentCode()) renderDetail(currentCode());
+    store.set(HKEY, obj); $("#dlg-holdings").close(); renderAll();
   } catch { alert("格式不對，請貼上完整的備份文字"); }
 };
 
-/* ---------- 載入 ---------- */
 async function load() {
   try {
     const r = await fetch("data/watch.json?t=" + Date.now(), { cache: "no-store" });
@@ -317,8 +489,15 @@ async function load() {
     $("#list").innerHTML = `<div class="empty">還沒有資料。<br>第一次排程跑完（或在 GitHub 手動執行一次）後就會出現。</div>`;
     return;
   }
+  const burst = parseFloat(store.get("burst", DATA.thresholds.volume_burst));
+  const sel = $("#sel-burst");
+  let opt = [...sel.options].find((o) => parseFloat(o.value) === burst);
+  if (!opt) { opt = new Option(String(burst), String(burst)); sel.add(opt); }
+  sel.value = opt.value;
   renderHeader();
-  renderList();
-  route();
+  renderStandards();
+  renderAll();
+  const m = location.hash.match(/^#s\/(.+)$/);
+  if (m) openCard(decodeURIComponent(m[1]));
 }
 load();

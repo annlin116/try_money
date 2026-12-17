@@ -2,22 +2,109 @@
   "_說明": "追蹤名單。新增股票：在 stocks 加一筆，type 填 台股ETF/台股個股/美股ETF/美股個股，market 填 TWSE/TPEx/US（台股填錯也沒關係，程式會自動改試另一個市場）。股數、成本不要放這裡——這個檔案是公開的，持股只存在你自己的瀏覽器。",
   "thresholds": {
     "volume_confirm": 1.2,
-    "volume_burst": 1.5
+    "volume_burst": 1.5,
+    "sr_days": 10,
+    "_sr_days說明": "支撐／壓力取近幾個交易日的最低／最高價（10 ≈ 兩週）"
+  },
+  "chip_rules": {
+    "_說明": "籌碼評分門檻，可調整",
+    "margin_drop_pct": 3.0,
+    "margin_flat_range": [
+      -2.0,
+      5.0
+    ],
+    "sbl_drop_pct": 2.0,
+    "daytrade_warn": 40.0,
+    "daytrade_strong": 50.0,
+    "cap_score": 5,
+    "hot_foreign_pct_of_volume": 10.0,
+    "hot_daytrade_pct": 30.0,
+    "hot_volume_ratio": 2.0
   },
   "stocks": [
-    {"code": "006208", "name": "富邦台50", "market": "TWSE", "type": "台股ETF"},
-    {"code": "8021", "name": "尖點", "market": "TWSE", "type": "台股個股"},
-    {"code": "1815", "name": "富喬", "market": "TWSE", "type": "台股個股"},
-    {"code": "2303", "name": "聯電", "market": "TWSE", "type": "台股個股"},
-    {"code": "2330", "name": "台積電", "market": "TWSE", "type": "台股個股"},
-    {"code": "3037", "name": "欣興", "market": "TWSE", "type": "台股個股"},
-    {"code": "2327", "name": "國巨", "market": "TWSE", "type": "台股個股"},
-    {"code": "2337", "name": "旺宏", "market": "TWSE", "type": "台股個股"},
-    {"code": "2408", "name": "南亞科", "market": "TWSE", "type": "台股個股"},
-    {"code": "2454", "name": "聯發科", "market": "TWSE", "type": "台股個股"},
-    {"code": "2308", "name": "台達電", "market": "TWSE", "type": "台股個股"},
-    {"code": "VT", "name": "Vanguard Total World Stock ETF", "market": "US", "type": "美股ETF"},
-    {"code": "MU", "name": "美光 Micron", "market": "US", "type": "美股個股"},
-    {"code": "NVDA", "name": "NVIDIA 輝達", "market": "US", "type": "美股個股"}
+    {
+      "code": "006208",
+      "name": "富邦台50",
+      "market": "TWSE",
+      "type": "台股ETF"
+    },
+    {
+      "code": "8021",
+      "name": "尖點",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "1815",
+      "name": "富喬",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2303",
+      "name": "聯電",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2330",
+      "name": "台積電",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "3037",
+      "name": "欣興",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2327",
+      "name": "國巨",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2337",
+      "name": "旺宏",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2408",
+      "name": "南亞科",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2454",
+      "name": "聯發科",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "2308",
+      "name": "台達電",
+      "market": "TWSE",
+      "type": "台股個股"
+    },
+    {
+      "code": "VT",
+      "name": "Vanguard Total World Stock ETF",
+      "market": "US",
+      "type": "美股ETF"
+    },
+    {
+      "code": "MU",
+      "name": "美光 Micron",
+      "market": "US",
+      "type": "美股個股"
+    },
+    {
+      "code": "NVDA",
+      "name": "NVIDIA 輝達",
+      "market": "US",
+      "type": "美股個股"
+    }
   ]
 }

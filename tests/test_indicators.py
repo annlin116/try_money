@@ -72,6 +72,9 @@ def test_support_resistance_window():
     bars = [bar(100 + i, 50 + i, 75 + i) for i in range(70)]
     sr = ind.support_resistance(bars, 60)
     assert sr == {"support": 60, "resistance": 169, "days": 60}
+    # 預設兩週＝10 個交易日：最後 10 根是 i=60..69
+    assert ind.support_resistance(bars) == {"support": 110, "resistance": 169, "days": 10}
+    assert ind.support_resistance(bars[:9]) is None
 
 
 def test_atr_pct_rank_last_is_highest():

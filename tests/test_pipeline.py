@@ -4,8 +4,18 @@ import math
 
 import pytest
 
-from pipeline import build, tw
+from pipeline import build, chipdata, tw
 from pipeline.net import FetchError
+
+
+@pytest.fixture(autouse=True)
+def no_network_chips(tmp_path, monkeypatch):
+    """流程測試不碰網路：籌碼抓取改成什麼都不做，快取放暫存資料夾。"""
+    monkeypatch.setattr(chipdata, "CHIPS", tmp_path / "chips")
+    monkeypatch.setattr(chipdata, "TDCC_DIR", tmp_path / "tdcc")
+    monkeypatch.setattr(chipdata, "update", lambda markets, dates, log: None)
+    monkeypatch.setattr(chipdata, "tdcc_update_latest", lambda log: None)
+    monkeypatch.setattr(chipdata, "tdcc_backfill", lambda codes, weeks, log: None)
 
 TPE = build.TPE
 
@@ -96,3 +106,23 @@ def test_intraday_provisional_bar(tmp_path, monkeypatch):
     assert s["data_kind"] == "盤中" and s["volume_partial"] and math.isclose(s["ind"]["close"], 999.0)
     # 快取不能被盤中暫定 K 棒污染
     assert build.load_cache("2330")["bars"][-1]["date"] != today.isoformat()
+
+
+def test_chips_attached(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(build, "CACHE", tmp_path / "bars")
+    bars = _fake_bars(90)
+    monkeypatch.setattr(tw, "fetch_history", lambda c, h, m: (list(bars), "TWSE"))
+    monkeypatch.setattr(build.us, "fetch_history", lambda s, period="8mo": list(bars))
+    monkeypatch.setattr(tw, "intraday_quotes", lambda items: {})
+    last = bars[-1]["date"]
+    p = chipdata.cache_path("TWSE", "insti", last)
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"2330": {"foreign": 100, "trust": 50, "dealer": 0}}))
+    data = build.build(dt.datetime(2026, 12, 17, 22, 0, tzinfo=TPE))
+    by = {s["code"]: s for s in data["stocks"]}
+    assert by["2330"]["chips"]["total"] == 15 and by["2330"]["chips"]["date"] == last
+    assert by["2308"]["chips"]["total"] is None  # 法人表裡沒有這檔、其他也沒資料 → 資料不足，不是 0 分
+    assert by["006208"]["chips"] == {"applicable": False, "reason": "ETF 籌碼面不適用"}
+    assert by["NVDA"]["chips"]["applicable"] is False
+    assert "融資減肥" in by["2330"]["chips"]["insufficient"]

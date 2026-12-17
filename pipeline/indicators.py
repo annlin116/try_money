@@ -151,9 +151,9 @@ def change_over(bars, days: int) -> Optional[float]:
     return pct(bars[-1]["close"], bars[-1 - days]["close"])
 
 
-def support_resistance(bars, n: int = 60) -> Optional[dict]:
-    """近 n 個交易日（含今日）的最低低點與最高高點；不足 n 筆時用現有資料並註明實際天數。"""
-    if len(bars) < 20:
+def support_resistance(bars, n: int = 10) -> Optional[dict]:
+    """近 n 個交易日（含今日）的最低低點與最高高點。資料不足 n 筆就不算。"""
+    if n < 2 or len(bars) < n:
         return None
     window = bars[-n:]
     return {
@@ -177,7 +177,7 @@ def rsi_label(r: Optional[float]) -> Optional[str]:
     return "超賣"
 
 
-def compute_all(bars, vol_confirm: float = 1.2, vol_burst: float = 1.5) -> dict:
+def compute_all(bars, vol_confirm: float = 1.2, vol_burst: float = 1.5, sr_days: int = 10) -> dict:
     closes = _closes(bars)
     last = bars[-1] if bars else None
     atr = atr_wilder(bars)
@@ -198,7 +198,7 @@ def compute_all(bars, vol_confirm: float = 1.2, vol_burst: float = 1.5) -> dict:
         "rsi_label": rsi_label(r),
         "chg5_pct": change_over(bars, 5),
         "chg20_pct": change_over(bars, 20),
-        "sr": support_resistance(bars),
+        "sr": support_resistance(bars, sr_days),
         "atr14": atr,
         "atr_pct": (atr / last["close"] * 100) if (atr is not None and last and last["close"]) else None,
         "atr_pct_rank60": atr_pct_rank(bars),

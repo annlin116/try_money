@@ -10,13 +10,14 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import indicators as ind
-from . import tw, us
+from . import chipdata, chipscore, tw, us
 from .net import FetchError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,6 +74,7 @@ def build(now: dt.datetime) -> dict:
     cfg = json.loads(CONFIG.read_text("utf-8"))
     th = cfg.get("thresholds", {})
     vc, vb = th.get("volume_confirm", 1.2), th.get("volume_burst", 1.5)
+    srd = int(th.get("sr_days", 10))
     today = now.date()
     status, results = [], []
 
@@ -130,10 +132,12 @@ def build(now: dt.datetime) -> dict:
                     rec["data_kind"] = "收盤"
             rec["volume_unit"] = "股" if rec["market"] == "US" else "張"
             rec["volume_partial"] = rec["data_kind"] == "盤中"
-            rec["ind"] = ind.compute_all(bars, vc, vb)
+            rec["ind"] = ind.compute_all(bars, vc, vb, srd)
         else:
             rec["data_date"], rec["ind"] = None, None
         rec["bars"] = bars[-KEEP_BARS:]
+
+    add_chips(results, cfg.get("chip_rules", {}), status)
 
     ok = [r for r in results if not r["error"]]
     status.insert(0, {"source": "日 K 行情", "ok": len(ok) == len(results),
@@ -142,10 +146,98 @@ def build(now: dt.datetime) -> dict:
                                  if len(ok) < len(results) else "")})
     return {
         "generated_at": now.isoformat(timespec="minutes"),
-        "thresholds": {"volume_confirm": vc, "volume_burst": vb},
+        "thresholds": {"volume_confirm": vc, "volume_burst": vb, "sr_days": srd},
+        "chip_rules": {k: v for k, v in {**chipscore.DEFAULTS, **cfg.get("chip_rules", {})}.items()
+                       if not k.startswith("_")},
         "status": status,
         "stocks": results,
     }
+
+
+CHIP_DAYS = 8  # 抓最近幾個交易日的籌碼（融資 5 日＋前一日股價、連買天數）
+
+
+def add_chips(results: list[dict], rules: dict, status: list) -> None:
+    """台股個股算籌碼分；台股 ETF 與美股標「不適用」。"""
+    for rec in results:
+        if rec["type"] == "台股ETF":
+            rec["chips"] = {"applicable": False, "reason": "ETF 籌碼面不適用"}
+        elif rec["market"] == "US":
+            rec["chips"] = {"applicable": False, "reason": "美股籌碼面不適用"}
+    targets = [r for r in results if r["type"] == "台股個股"]
+    if not targets:
+        return
+    # 交易日曆：用快取裡已收盤的 K 棒日期（不含盤中暫定 K 棒）
+    closed = {}
+    for r in results:
+        if r["market"] in ("TWSE", "TPEx"):
+            for b in load_cache(r["code"])["bars"]:
+                closed[b["date"]] = True
+    dates = sorted(closed)[-CHIP_DAYS:]
+    if not dates:
+        for r in targets:
+            r["chips"] = {"applicable": True, "total": None, "note": "沒有行情資料，無法算籌碼"}
+        return
+    markets = sorted({r["market"] for r in targets})
+    chipdata.update(markets, dates, status)
+    codes = [r["code"] for r in targets]
+    chipdata.tdcc_update_latest(status)
+    if any(len(chipdata.tdcc_weeks(c, 4)) < 4 for c in codes):
+        chipdata.tdcc_backfill(codes, 4, status)
+
+    for r in targets:
+        m = r["market"]
+        cdate = chipdata.latest_date_with(m, "insti", dates)
+        if not cdate:
+            r["chips"] = {"applicable": True, "total": None, "note": "三大法人資料不足，無法評分"}
+            continue
+        ds = dates[: dates.index(cdate) + 1]
+        bars = [b for b in load_cache(r["code"])["bars"] if b["date"] <= cdate]
+        try:
+            r["chips"] = chipscore.score_stock(
+                ds,
+                chipdata.series(m, "insti", ds, r["code"]),
+                chipdata.series(m, "margin", ds, r["code"]),
+                chipdata.series(m, "sbl", ds, r["code"]),
+                chipdata.series(m, "daytrade", ds, r["code"]),
+                {b["date"]: b for b in bars},
+                chipdata.tdcc_weeks(r["code"], 4),
+                ind.volume_ratio(bars),
+                rules,
+            )
+        except Exception as e:  # noqa: BLE001
+            r["chips"] = {"applicable": True, "total": None, "note": f"籌碼計算錯誤：{e}"}
+
+
+def _recent_weekdays(n: int) -> list[str]:
+    d = dt.datetime.now(TPE).date() - dt.timedelta(days=1)
+    out = []
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d.isoformat())
+        d -= dt.timedelta(days=1)
+    return out
+
+
+def _chip_check(market: str, source: str):
+    """找最近一個有資料的交易日，回報筆數；欄位對不上時把實際欄位印出來方便修。"""
+    for d in _recent_weekdays(6):
+        try:
+            data = chipdata.fetch_day(market, source, d)
+        except chipdata.ParseError as e:
+            raise RuntimeError(f"欄位對不上（{d}）：{e}") from e
+        if data:
+            sample = next(iter(data.items()))
+            return f"{d} 共 {len(data)} 檔，例：{sample[0]} {sample[1]}"
+    return 0
+
+
+def _tdcc_check():
+    import requests
+    r = requests.get(chipdata.TDCC_QRY, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    t = re.search(r'name="SYNCHRONIZER_TOKEN"', r.text)
+    sel = re.findall(r'<option[^>]*value="(\d{8})"', r.text)
+    return f"查詢頁正常，可選 {len(sel)} 週，最新 {sel[0]}" if t and sel else 0
 
 
 def selftest() -> int:
@@ -159,6 +251,16 @@ def selftest() -> int:
         ("證交所盤中報價（2330）", lambda: f"回應正常，{len(tw.intraday_quotes([('2330', 'TWSE')]))} 檔有成交價（非交易時間為 0 屬正常）"),
         ("Yahoo 美股（NVDA）", lambda: len(us.fetch_history("NVDA", "1mo"))),
     ]
+    for market, label in (("TWSE", "上市"), ("TPEx", "上櫃")):
+        for src in chipdata.SOURCES:
+            checks.append((f"{label}{chipdata.NAMES[src]}", lambda m=market, s=src: _chip_check(m, s)))
+
+    def tdcc_latest():
+        log = []
+        chipdata.tdcc_update_latest(log)
+        return log[0]["detail"] if log[0]["ok"] else 0
+
+    checks += [("集保千張大戶（開放資料）", tdcc_latest), ("集保個股歷史查詢頁", _tdcc_check)]
     lines, failed = ["| 資料來源 | 結果 |", "|---|---|"], 0
     for name, fn in checks:
         try:
@@ -168,7 +270,7 @@ def selftest() -> int:
             failed += not ok
         except Exception as e:  # noqa: BLE001
             failed += 1
-            lines.append(f"| {name} | ❌ {type(e).__name__}: {str(e)[:150]} |")
+            lines.append(f"| {name} | ❌ {type(e).__name__}: {str(e)[:400]} |")
     report = "## 資料來源自我檢查\n\n" + "\n".join(lines) + "\n"
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
