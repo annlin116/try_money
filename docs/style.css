@@ -154,3 +154,6 @@ dialog::backdrop { background: rgb(0 0 0 / .5); }
 dialog h3 { margin-top: 0; }
 .foot { padding: 6px 18px 34px; text-align: center; max-width: 760px; margin: 0 auto; }
 .empty { text-align: center; padding: 50px 20px; color: var(--muted); }
+
+.banner details { margin-top: 4px; }
+.banner summary { cursor: pointer; color: var(--muted); }

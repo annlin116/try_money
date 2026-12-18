@@ -35,8 +35,14 @@ def get_json(url: str, params: dict | None = None, retries: int = 2, timeout: in
             r = _session.get(url, params=params, timeout=timeout)
             _last[host] = time.time()
             r.raise_for_status()
-            return r.json()
-        except Exception as e:  # noqa: BLE001 — 任何錯誤都重試，最後統一回報
+            try:
+                return r.json()
+            except ValueError as e:  # 拿到 HTML：多半是網址錯或被擋，重試也沒用
+                raise FetchError(f"{host}: 回應不是 JSON（HTTP {r.status_code}，網址可能已變更）") from e
+        except FetchError:
+            _last[host] = time.time()
+            raise
+        except Exception as e:  # noqa: BLE001 — 連線類錯誤才重試，最後統一回報
             _last[host] = time.time()
             last_err = e
             time.sleep(8 * (attempt + 1))

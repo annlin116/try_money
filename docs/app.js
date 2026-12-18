@@ -103,7 +103,7 @@ function renderSignals() {
     return `<div class="sig" data-code="${esc(s.code)}">
       <div class="sig-l"><span class="sig-name">${esc(s.name)}</span><span class="sig-code">${esc(s.code)}</span>
         <div class="tags">${t.map((x) => `<span class="tag ${x.cls}">${esc(x.text)}</span>`).join("")}</div></div>
-      <div class="sig-r"><span class="${dirCls(i.change_pct)}">${fmt(i.close, d === 0 ? 1 : d)}</span>
+      <div class="sig-r"><span class="${dirCls(i.change_pct)}">${fmt(i.close, d)}</span>
         <div class="chg ${dirCls(i.change_pct)}">${fmtPct(i.change_pct)}</div></div></div>`;
   }).join("");
   $("#signals").querySelectorAll(".sig").forEach((el) => (el.onclick = () => openCard(el.dataset.code)));
@@ -443,7 +443,8 @@ function renderHeader() {
   $("#gen").textContent = `資料產生於 ${g.slice(0, 10)} ${g.slice(11, 16)}（台北）・各股行情時點見卡片`;
   const bad = DATA.status.filter((x) => !x.ok);
   $("#status").innerHTML = bad.length
-    ? `<div class="banner">⚠ 部分資料沒抓到：${bad.map((x) => `${esc(x.source)}（${esc(x.detail)}）`).join("；")}。沒抓到的項目顯示上次成功的資料或「資料不足」，下次排程會再試。</div>`
+    ? `<div class="banner">⚠ 這次有 ${bad.length} 項資料沒抓到：${bad.map((x) => esc(x.source)).join("、")}。相關數字顯示上次成功的資料或「資料不足」，下次排程會再試。
+        <details><summary class="xs">技術細節</summary><div class="xs muted">${bad.map((x) => `${esc(x.source)}：${esc(x.detail)}`).join("<br>")}</div></details></div>`
     : "";
   // 新增股票：打開 GitHub 上的名單檔編輯頁
   const owner = location.hostname.split(".")[0];

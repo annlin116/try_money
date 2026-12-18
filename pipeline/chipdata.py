@@ -23,15 +23,16 @@ TWSE = {
     "insti": ("https://www.twse.com.tw/rwd/zh/fund/T86", {"selectType": "ALLBUT0999"}),
     "margin": ("https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN", {"selectType": "ALL"}),
     "sbl": ("https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U", {}),
-    "daytrade": ("https://www.twse.com.tw/rwd/zh/trading/exchange/TWTB4U", {"selectType": "All"}),
+    "daytrade": ("https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U", {"selectType": "All"}),
 }
 TPEX = {
     "insti": ("https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade", {"type": "Daily", "sect": "EW"}),
     "margin": ("https://www.tpex.org.tw/www/zh-tw/margin/balance", {}),
     "sbl": ("https://www.tpex.org.tw/www/zh-tw/margin/sbl", {}),
-    "daytrade": ("https://www.tpex.org.tw/www/zh-tw/intraday/stat", {}),
 }
 SOURCES = ["insti", "margin", "sbl", "daytrade"]
+# 櫃買個股當沖表還沒找到穩定的端點：上櫃股的當沖比會顯示「資料不足」
+SOURCES_BY_MARKET = {"TWSE": SOURCES, "TPEx": ["insti", "margin", "sbl"]}
 
 
 # ---------- 表格解析 ----------
@@ -90,7 +91,28 @@ def _rows(fields, rows, code_i, cols: dict, divisors: dict | None = None):
     return out
 
 
+# 櫃買三大法人表的 7 組欄位順序（每組：買進、賣出、買賣超股數）
+TPEX_INSTI_GROUPS = ["外資及陸資(不含外資自營商)", "外資自營商", "外資及陸資合計", "投信",
+                     "自營商(自行買賣)", "自營商(避險)", "自營商合計"]
+
+
+def parse_insti_positional(fields, rows):
+    nets = [i for i, f in enumerate(map(_n, fields)) if f == "買賣超股數"]
+    if len(nets) != 7 or _n(fields[0]) != "代號":
+        return None
+    g = dict(zip(TPEX_INSTI_GROUPS, nets))
+    d = _rows(fields, rows, 0, {"f1": g["外資及陸資(不含外資自營商)"], "f2": g["外資自營商"],
+                                "trust": g["投信"], "dealer": g["自營商合計"]},
+              {"f1": 1000.0, "f2": 1000.0, "trust": 1000.0, "dealer": 1000.0})
+    return {c: {"foreign": (v["f1"] or 0) + (v["f2"] or 0), "trust": v["trust"] or 0, "dealer": v["dealer"]}
+            for c, v in d.items() if v["f1"] is not None}
+
+
 def parse_insti(j):
+    for fields, rows in tables_of(j):
+        got = parse_insti_positional(fields, rows)
+        if got is not None:
+            return got
     fields, rows = pick_table(j, [["投信", "買賣超"]])
     if not fields:
         raise ParseError(f"三大法人表找不到投信買賣超欄：{_all_fields(j)}")
@@ -190,9 +212,11 @@ def load_day(market, source, date):
 def update(markets: list[str], dates: list[str], log: list) -> None:
     """補齊每個市場、每個來源在 dates 裡缺的日期。失敗記到 log，不中斷。"""
     for market in markets:
-        for source in SOURCES:
+        for source in SOURCES_BY_MARKET.get(market, SOURCES):
             got, missing, errors = 0, [], []
             for date in dates:
+                if len(errors) >= 2:
+                    break
                 p = cache_path(market, source, date)
                 if p.exists():
                     continue
@@ -213,7 +237,7 @@ def update(markets: list[str], dates: list[str], log: list) -> None:
             if missing:
                 detail += f"；尚未公布或無資料：{', '.join(missing)}"
             if errors:
-                detail += f"；錯誤：{errors[0]}" + (f" 等 {len(errors)} 筆" if len(errors) > 1 else "")
+                detail += f"；錯誤：{errors[0]}（本次先停，下次排程再試）"
             log.append({"source": f"{'上市' if market == 'TWSE' else '上櫃'}{NAMES[source]}", "ok": ok, "detail": detail})
 
 
@@ -342,10 +366,10 @@ def tdcc_backfill(codes: list[str], weeks: int, log: list) -> None:
             if need:
                 TDCC_DIR.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps(cur, separators=(",", ":")), "utf-8")
-        log.append({"source": "集保千張大戶（歷史回補）", "ok": not errs,
-                    "detail": f"補了 {done} 筆" + (f"；失敗 {len(errs)} 筆，例：{errs[0]}" if errs else "")})
+        log.append({"source": "集保千張大戶", "ok": not errs,
+                    "detail": (f"補了 {done} 筆" if done else "已是最新") + (f"；失敗 {len(errs)} 筆，例：{errs[0]}" if errs else "")})
     except Exception as e:  # noqa: BLE001
-        log.append({"source": "集保千張大戶（歷史回補）", "ok": False, "detail": str(e)[:200]})
+        log.append({"source": "集保千張大戶", "ok": False, "detail": str(e)[:200]})
 
 
 def tdcc_weeks(code: str, n: int = 4) -> list[tuple[str, float]]:

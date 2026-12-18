@@ -181,9 +181,7 @@ def add_chips(results: list[dict], rules: dict, status: list) -> None:
     markets = sorted({r["market"] for r in targets})
     chipdata.update(markets, dates, status)
     codes = [r["code"] for r in targets]
-    chipdata.tdcc_update_latest(status)
-    if any(len(chipdata.tdcc_weeks(c, 4)) < 4 for c in codes):
-        chipdata.tdcc_backfill(codes, 4, status)
+    chipdata.tdcc_backfill(codes, 4, status)  # 只查缺的週；新的一週出現時會自動補
 
     for r in targets:
         m = r["market"]
@@ -252,15 +250,10 @@ def selftest() -> int:
         ("Yahoo 美股（NVDA）", lambda: len(us.fetch_history("NVDA", "1mo"))),
     ]
     for market, label in (("TWSE", "上市"), ("TPEx", "上櫃")):
-        for src in chipdata.SOURCES:
+        for src in chipdata.SOURCES_BY_MARKET[market]:
             checks.append((f"{label}{chipdata.NAMES[src]}", lambda m=market, s=src: _chip_check(m, s)))
 
-    def tdcc_latest():
-        log = []
-        chipdata.tdcc_update_latest(log)
-        return log[0]["detail"] if log[0]["ok"] else 0
-
-    checks += [("集保千張大戶（開放資料）", tdcc_latest), ("集保個股歷史查詢頁", _tdcc_check)]
+    checks += [("集保個股查詢頁（千張大戶）", _tdcc_check)]
     lines, failed = ["| 資料來源 | 結果 |", "|---|---|"], 0
     for name, fn in checks:
         try:
