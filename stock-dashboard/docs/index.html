@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0f11">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>看盤</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <h1>看盤</h1>
+    <div class="top-actions">
+      <button id="btn-holdings" class="ghost sm">持股備份</button>
+      <button id="btn-theme" class="ghost sm" aria-label="切換深淺色">◐</button>
+    </div>
+  </div>
+  <p id="gen" class="muted xs"></p>
+</header>
+
+<main>
+  <div id="status"></div>
+
+  <section id="advice" class="panel accent" hidden></section>
+  <section id="signals" class="panel" hidden></section>
+
+  <section class="panel flat">
+    <div class="sec-head">
+      <h2 id="list-title">追蹤名單</h2>
+      <a id="btn-add" class="pill-btn" target="_blank" rel="noopener">＋ 新增股票</a>
+    </div>
+    <div class="controls">
+      <label>排序
+        <select id="sel-sort">
+          <option value="default">預設（ETF 優先）</option>
+          <option value="chg">漲跌幅</option>
+          <option value="dist">距月線</option>
+          <option value="chips">籌碼分</option>
+          <option value="vol">量比</option>
+        </select>
+      </label>
+      <label>爆大量門檻
+        <select id="sel-burst">
+          <option>1.2</option><option>1.5</option><option>2.0</option><option>2.5</option><option>3.0</option>
+        </select>
+        <span class="muted xs">倍（20 日均量）</span>
+      </label>
+    </div>
+    <div id="filters" class="filters">
+      <button data-f="all" class="on">全部</button>
+      <button data-f="hold">持股</button>
+      <button data-f="track">追蹤</button>
+      <button data-f="tw">台股</button>
+      <button data-f="us">美股</button>
+    </div>
+    <div id="list" aria-live="polite"></div>
+  </section>
+
+  <section id="standards" class="panel"></section>
+</main>
+
+<dialog id="dlg-holdings">
+  <form method="dialog">
+    <h3>持股備份</h3>
+    <p class="xs muted">股數、成本只存在這台裝置的瀏覽器，不會上傳。換手機或清除瀏覽資料前，先複製保存下面這段文字；到新裝置貼上後按「匯入」。</p>
+    <textarea id="holdings-json" rows="8"></textarea>
+    <div class="row-end">
+      <button type="button" id="btn-import">匯入</button>
+      <button value="close">關閉</button>
+    </div>
+  </form>
+</dialog>
+
+<footer class="foot xs muted">
+  追蹤參考，非投資建議。所有判斷都由固定規則產生，數字皆標示資料日期；抓不到的資料顯示「資料不足」，不補值。<br>
+  資料來源：臺灣證券交易所、證券櫃檯買賣中心、臺灣集中保管結算所（政府資料開放授權）；美股 Yahoo Finance。圖表：TradingView Lightweight Charts。
+</footer>
+
+<script src="vendor/lightweight-charts.standalone.production.js"></script>
+<script src="rules.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
