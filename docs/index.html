@@ -6,22 +6,26 @@
 <meta name="theme-color" content="#0e0f11">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>看盤</title>
+<title>大撈一筆</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <div class="top-row">
-    <h1>看盤</h1>
+    <h1>大撈一筆</h1>
     <div class="top-actions">
       <button id="btn-holdings" class="ghost sm">持股備份</button>
       <button id="btn-theme" class="ghost sm" aria-label="切換深淺色">◐</button>
     </div>
   </div>
   <p id="gen" class="muted xs"></p>
+  <nav class="tabs" id="tabs">
+    <button data-tab="watch" class="on">看盤</button>
+    <button data-tab="sim">模擬操盤</button>
+  </nav>
 </header>
 
-<main>
+<main id="view-watch">
   <div id="status"></div>
 
   <section id="advice" class="panel accent" hidden></section>
@@ -60,6 +64,10 @@
   </section>
 
   <section id="standards" class="panel"></section>
+</main>
+
+<main id="view-sim" hidden>
+  <section id="sim" class="panel"></section>
 </main>
 
 <dialog id="dlg-holdings">

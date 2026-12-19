@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config" / "watchlist.json"
 CACHE = ROOT / "cache"
 OUT = ROOT / "docs" / "data" / "watch.json"
+SNAP = ROOT / "docs" / "data" / "snapshots.json"   # 給操盤手模擬用（pipeline/sim.js）
 TPE = ZoneInfo("Asia/Taipei")
 NY = ZoneInfo("America/New_York")
 TYPE_ORDER = ["台股ETF", "台股個股", "美股ETF", "美股個股"]
@@ -137,7 +138,8 @@ def build(now: dt.datetime) -> dict:
             rec["data_date"], rec["ind"] = None, None
         rec["bars"] = bars[-KEEP_BARS:]
 
-    add_chips(results, cfg.get("chip_rules", {}), status)
+    chip_dates = add_chips(results, cfg.get("chip_rules", {}), status)
+    add_snapshots(results, chip_dates, cfg.get("chip_rules", {}), vc, vb, srd)
 
     ok = [r for r in results if not r["error"]]
     status.insert(0, {"source": "日 K 行情", "ok": len(ok) == len(results),
@@ -154,7 +156,9 @@ def build(now: dt.datetime) -> dict:
     }
 
 
-CHIP_DAYS = 8  # 抓最近幾個交易日的籌碼（融資 5 日＋前一日股價、連買天數）
+CHIP_DAYS = 16      # 抓最近幾個交易日的籌碼：回測 8 天 × 每天往前看 8 天
+SCORE_DAYS = 8      # 每次評分用的籌碼天數（融資 5 日＋前一日股價、連買天數）
+SIM_DAYS = 8        # 操盤手回測／每日快照的天數
 
 
 def add_chips(results: list[dict], rules: dict, status: list) -> None:
@@ -166,7 +170,7 @@ def add_chips(results: list[dict], rules: dict, status: list) -> None:
             rec["chips"] = {"applicable": False, "reason": "美股籌碼面不適用"}
     targets = [r for r in results if r["type"] == "台股個股"]
     if not targets:
-        return
+        return None
     # 交易日曆：用快取裡已收盤的 K 棒日期（不含盤中暫定 K 棒）
     closed = {}
     for r in results:
@@ -177,34 +181,63 @@ def add_chips(results: list[dict], rules: dict, status: list) -> None:
     if not dates:
         for r in targets:
             r["chips"] = {"applicable": True, "total": None, "note": "沒有行情資料，無法算籌碼"}
-        return
+        return None
     markets = sorted({r["market"] for r in targets})
     chipdata.update(markets, dates, status)
     codes = [r["code"] for r in targets]
     chipdata.tdcc_backfill(codes, 4, status)  # 只查缺的週；新的一週出現時會自動補
 
     for r in targets:
-        m = r["market"]
-        cdate = chipdata.latest_date_with(m, "insti", dates)
-        if not cdate:
-            r["chips"] = {"applicable": True, "total": None, "note": "三大法人資料不足，無法評分"}
-            continue
-        ds = dates[: dates.index(cdate) + 1]
-        bars = [b for b in load_cache(r["code"])["bars"] if b["date"] <= cdate]
-        try:
-            r["chips"] = chipscore.score_stock(
-                ds,
-                chipdata.series(m, "insti", ds, r["code"]),
-                chipdata.series(m, "margin", ds, r["code"]),
-                chipdata.series(m, "sbl", ds, r["code"]),
-                chipdata.series(m, "daytrade", ds, r["code"]),
-                {b["date"]: b for b in bars},
-                chipdata.tdcc_weeks(r["code"], 4),
-                ind.volume_ratio(bars),
-                rules,
-            )
-        except Exception as e:  # noqa: BLE001
-            r["chips"] = {"applicable": True, "total": None, "note": f"籌碼計算錯誤：{e}"}
+        r["chips"] = chip_score_at(r, dates, dates[-1], rules)
+    return dates
+
+
+def chip_score_at(r: dict, dates: list[str], upto: str, rules: dict) -> dict:
+    """某一天（含）以前看得到的籌碼分。回測時 upto 是過去的日期，只用那天以前的資料。"""
+    m = r["market"]
+    avail = [d for d in dates if d <= upto]
+    cdate = chipdata.latest_date_with(m, "insti", avail)
+    if not cdate:
+        return {"applicable": True, "total": None, "note": "三大法人資料不足，無法評分"}
+    ds = avail[: avail.index(cdate) + 1][-SCORE_DAYS:]
+    bars = [b for b in load_cache(r["code"])["bars"] if b["date"] <= cdate]
+    try:
+        return chipscore.score_stock(
+            ds,
+            chipdata.series(m, "insti", ds, r["code"]),
+            chipdata.series(m, "margin", ds, r["code"]),
+            chipdata.series(m, "sbl", ds, r["code"]),
+            chipdata.series(m, "daytrade", ds, r["code"]),
+            {b["date"]: b for b in bars},
+            chipdata.tdcc_weeks(r["code"], 4, upto=cdate),
+            ind.volume_ratio(bars),
+            rules,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"applicable": True, "total": None, "note": f"籌碼計算錯誤：{e}"}
+
+
+def add_snapshots(results: list[dict], chip_dates: list[str] | None, rules: dict,
+                  vc: float, vb: float, srd: int) -> None:
+    """每檔最近 SIM_DAYS 個「已收盤」交易日的指標與籌碼，給操盤手逐日重播。盤中暫定 K 棒不算。"""
+    for r in results:
+        if r["market"] == "US":
+            bars = list(r["bars"])
+            if r.get("data_kind") == "盤中" and bars:
+                bars = bars[:-1]
+        else:
+            bars = load_cache(r["code"])["bars"]
+        snaps = []
+        for i in range(max(0, len(bars) - SIM_DAYS), len(bars)):
+            d = bars[i]["date"]
+            sub_bars = bars[: i + 1]
+            if r["type"] == "台股個股":
+                chips = chip_score_at(r, chip_dates, d, rules) if chip_dates else \
+                    {"applicable": True, "total": None, "note": "沒有籌碼資料"}
+            else:
+                chips = r.get("chips")
+            snaps.append({"date": d, "ind": ind.compute_all(sub_bars, vc, vb, srd), "chips": chips})
+        r["snapshots"] = snaps
 
 
 def _recent_weekdays(n: int) -> list[str]:
@@ -285,7 +318,10 @@ def main() -> int:
         traceback.print_exc()
         return 1
     OUT.parent.mkdir(parents=True, exist_ok=True)
+    snaps = {s["code"]: s.pop("snapshots", []) for s in data["stocks"]}
     OUT.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")
+    SNAP.write_text(json.dumps({"generated_at": data["generated_at"], "snapshots": snaps},
+                               ensure_ascii=False, separators=(",", ":")), "utf-8")
     for s in data["status"]:
         print(("OK  " if s["ok"] else "FAIL"), s["source"], s["detail"])
     for r in data["stocks"]:

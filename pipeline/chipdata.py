@@ -372,11 +372,15 @@ def tdcc_backfill(codes: list[str], weeks: int, log: list) -> None:
         log.append({"source": "集保千張大戶", "ok": False, "detail": str(e)[:200]})
 
 
-def tdcc_weeks(code: str, n: int = 4) -> list[tuple[str, float]]:
+def tdcc_weeks(code: str, n: int = 4, upto: str | None = None) -> list[tuple[str, float]]:
+    """最近 n 週的千張大戶比例；upto（YYYY-MM-DD）指定時只取那天以前的週，回測用。"""
     if not TDCC_DIR.exists():
         return []
+    limit = upto.replace("-", "") if upto else None
     out = []
     for p in sorted(TDCC_DIR.glob("*.json")):
+        if limit and p.stem > limit:
+            continue
         v = json.loads(p.read_text("utf-8")).get(code)
         if v is not None:
             out.append((p.stem, v))

@@ -157,3 +157,24 @@ dialog h3 { margin-top: 0; }
 
 .banner details { margin-top: 4px; }
 .banner summary { cursor: pointer; color: var(--muted); }
+
+/* 分頁 */
+.tabs { display: flex; gap: 6px; margin-top: 8px; }
+.tabs button { flex: 1; border-radius: 10px; padding: 7px 0; font-weight: 600; background: transparent; }
+.tabs button.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.preview { font-size: 11.5px; color: var(--warn); margin-left: 4px; }
+/* 模擬操盤 */
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.stat { background: var(--card2); border-radius: 12px; padding: 10px 12px; }
+.stat .k { font-size: 12px; color: var(--muted); }
+.stat .v { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.stat .s { font-size: 11.5px; color: var(--muted); }
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.tbl th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 4px 4px; border-bottom: 1px solid var(--line); }
+.tbl td { padding: 7px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.tbl td.r, .tbl th.r { text-align: right; }
+.trade { background: var(--card2); border-radius: 12px; padding: 9px 12px; margin-top: 8px; font-size: 13.5px; }
+.trade .trade-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.trade .why { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.bt { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; margin-left: 4px; }
+.act-續抱 { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--accent); }

@@ -9,6 +9,7 @@ const open = new Set();
 let filter = "all";
 let sortBy = "default";
 let showAllAdvice = false;
+let SIM = null;   // 操盤手的帳本（docs/data/sim.json），沒有就是 null
 
 /* ---------- 小工具 ---------- */
 const $ = (s) => document.querySelector(s);
@@ -32,7 +33,22 @@ const digits = (s) => Rules.digits(s);
 const mktLabel = (s) => (s.market === "US" ? "美股" : s.market === "TPEx" ? "台股上櫃" : "台股上市");
 const loadH = () => store.get(HKEY, {});
 const th = () => ({ volume_confirm: DATA.thresholds.volume_confirm, volume_burst: parseFloat(store.get("burst", DATA.thresholds.volume_burst)) });
-const holds = (code) => { const h = loadH()[code]; return !!(h && isNum(h.shares) && h.shares > 0); };
+// 「持股」指操盤手的持倉（大家看到的都一樣）；你自己填的股數成本只用來算你的損益
+const simPos = (code) => (SIM && SIM.positions && SIM.positions[code]) || null;
+const holds = (code) => !!simPos(code);
+
+/** 這檔今天操盤手的動作：收盤後已經記帳的就用帳本上的；比帳本新的資料（盤中）用規則即時試算。 */
+function actionFor(s) {
+  const T = th();
+  const pos = simPos(s.code);
+  const fresh = Rules.trade(s, pos, T);
+  const last = SIM && SIM.last && SIM.last[s.code];
+  if (last && last.date === s.data_date) {
+    return { ...fresh, action: last.action, confidence: last.confidence, reason: last.reason,
+      trigger: last.trigger, warnings: last.warnings || [], holding: !!pos || last.action === "賣出", preview: false };
+  }
+  return { ...fresh, preview: s.data_kind === "盤中" ? "盤中試算，收盤才成交" : SIM ? "尚未記帳" : null };
+}
 
 function dataLabel(s, short) {
   if (!s.data_date) return "無資料";
@@ -59,9 +75,9 @@ applyTheme(store.get("theme", "dark"));
 function renderAdvice() {
   const T = th(), H = loadH();
   const stocks = DATA.stocks.filter((s) => s.ind);
-  const ov = Rules.overview(stocks, H, T);
-  const items = stocks.map((s) => ({ s, a: Rules.advise(s, H[s.code], T) }));
-  const rank = { 賣出: 0, 減碼: 1, 買進: 2, 加碼: 2, 持有: 3, 觀望: 4 };
+  const items = stocks.map((s) => ({ s, a: actionFor(s) }));
+  const ov = Rules.overview(items);
+  const rank = { 賣出: 0, 減碼: 1, 買進: 2, 加碼: 2, 續抱: 3, 觀望: 4 };
   items.sort((x, y) => rank[x.a.action] - rank[y.a.action]); // 需要動作的排前面，同級維持名單順序
   const chipDates = [...new Set(stocks.map((s) => s.chips && s.chips.date).filter(Boolean))].sort();
   const twDate = stocks.filter((s) => s.market !== "US").map((s) => s.data_date).sort().pop();
@@ -71,7 +87,7 @@ function renderAdvice() {
   $("#advice").hidden = false;
   $("#advice").innerHTML = `
     <h2><span class="ico">✦</span>今日操作建議</h2>
-    <p class="sub xs muted">固定規則產生・技術面＋籌碼面（股癌話題尚未加入）</p>
+    <p class="sub xs muted">網站本身就是操盤手：固定規則、以收盤價模擬成交（股癌話題尚未加入）</p>
     <p class="xs muted" style="margin:6px 0 0">${g.slice(5, 10).replace("-", "/")} ${g.slice(11, 16)} 產生・行情 台股 ${esc(twDate || "—")}${usDate ? `、美股 ${esc(usDate)}` : ""}・籌碼資料 ${esc(chipDates.pop() || "—")}</p>
     <div class="overview">${esc(ov.text)}</div>
     ${shown.map(({ s, a }) => adviceCard(s, a)).join("")}
@@ -85,7 +101,7 @@ function adviceCard(s, a) {
   return `<div class="adv" data-code="${esc(s.code)}">
     <div class="adv-head"><span class="act act-${a.action}">${a.action}</span>
       <span class="adv-name">${esc(s.name)}</span><span class="adv-code">${esc(s.code)}</span>
-      <span class="adv-meta">${a.holding ? "持有" : "追蹤"}・信心${a.confidence}</span></div>
+      <span class="adv-meta">${a.action === "賣出" ? "今天出場" : a.action === "買進" ? "今天進場" : a.holding ? "操盤手持有" : "空手"}・信心${a.confidence}</span>${a.preview ? `<span class="preview">${esc(a.preview)}</span>` : ""}</div>
     <p>${esc(a.reason)}</p>
     ${a.warnings.map((w) => `<div class="w">⚠ ${esc(w)}</div>`).join("")}
     ${a.trigger || a.invalidate ? `<p class="when">${a.trigger ? `觸發：${esc(a.trigger)}` : ""}${a.trigger && a.invalidate ? "；" : ""}${a.invalidate ? esc(a.invalidate) : ""}</p>` : ""}
@@ -136,7 +152,7 @@ function renderList() {
     $("#list").innerHTML = `<div class="empty">${filter === "hold" ? "還沒有填持股。點開任一檔，在「我的持股」按編輯填股數和成本。" : "沒有符合的股票"}</div>`;
     return;
   }
-  $("#list").innerHTML = list.map((s) => stockCard(s, Rules.advise(s, H[s.code], T), T)).join("");
+  $("#list").innerHTML = list.map((s) => stockCard(s, actionFor(s), T)).join("");
   $("#list").querySelectorAll(".card").forEach((el) => {
     const code = el.dataset.code;
     el.querySelector(".card-sum").onclick = () => toggle(code);
@@ -152,7 +168,7 @@ function stockCard(s, a, T) {
   const badges = [];
   if (s.type.includes("ETF")) badges.push(`<span class="badge">ETF</span>`);
   if (i) badges.push(`<span class="act act-${a.action}">${a.action}</span>`);
-  if (holds(s.code)) badges.push(`<span class="badge">持股</span>`);
+  if (holds(s.code)) badges.push(`<span class="badge">操盤手持有</span>`);
   const tags = Rules.signalTags(s, T).map((x) => `<span class="tag ${x.cls}">${esc(x.text)}</span>`).join("");
   let chipTxt = "";
   if (c && !c.applicable) chipTxt = `<span>籌碼面不適用</span>`;
@@ -206,7 +222,7 @@ function fillBody(code) {
   const s = DATA.stocks.find((x) => x.code === code);
   const el = document.getElementById("card-" + code).querySelector(".card-body");
   const H = loadH(), h = H[code] || {};
-  const a = Rules.advise(s, H[code], th());
+  const a = actionFor(s);
   const i = s.ind, d = digits(s);
   const ml = i && i.month_line, ma = i && i.ma, sr = i && i.sr;
   const last = s.bars.length ? s.bars[s.bars.length - 1] : null;
@@ -226,7 +242,7 @@ function fillBody(code) {
       <div><div class="k">近 5 日</div><div class="v ${dirCls(i && i.chg5_pct)}">${i ? fmtPct(i.chg5_pct, 1) : NA}</div></div>
       <div><div class="k">近 20 日</div><div class="v ${dirCls(i && i.chg20_pct)}">${i ? fmtPct(i.chg20_pct, 1) : NA}</div></div>
     </div>
-    ${checksBox(a)}
+    ${checksBox({ ...a, _code: code })}
     ${chipBox(s)}
     ${atrBox(s, h)}
     ${holdingBox(s, h)}
@@ -237,7 +253,10 @@ function fillBody(code) {
 
 function checksBox(a) {
   if (!a.checks.length) return "";
-  return `<div class="box"><h3>總評：<span class="act act-${a.action}">${a.action}</span> <span class="xs muted">信心${a.confidence}・買進標準 ${a.passed}/${a.total}</span></h3>
+  const code = a._code;
+  const p = code ? simPos(code) : null;
+  const posLine = p ? `<p class="sm" style="margin:2px 0 6px">操盤手持有 ${fmt(p.shares, 0)} 股，均價 ${fmt(p.avg_cost, 2)}，${p.entry_date} 進場（第 ${p.buys} 次買進${p.reduced ? "，已減碼" : ""}）</p>` : "";
+  return `<div class="box"><h3>操盤手：<span class="act act-${a.action}">${a.action}</span> <span class="xs muted">信心${a.confidence}・買進標準 ${a.passed}/${a.total}</span>${a.preview ? `<span class="preview">${esc(a.preview)}</span>` : ""}</h3>${posLine}
     <ul class="checks">${a.checks.map((c) => `<li class="${c.ok ? "ok" : "no"}">${c.ok ? "✓" : "✗"} ${esc(c.label)}${c.ok ? "" : `<span class="xs">（${esc(c.miss)}）</span>`}</li>`).join("")}</ul>
     ${a.trigger ? `<p class="xs muted" style="margin:6px 0 0">觸發：${esc(a.trigger)}</p>` : ""}
     ${a.invalidate ? `<p class="xs muted" style="margin:2px 0 0">${esc(a.invalidate)}</p>` : ""}</div>`;
@@ -360,7 +379,7 @@ function holdingBox(s, h) {
       <dt>未實現損益</dt><dd class="${dirCls(pnl)}">${fmt(pnl, 0)} ${unit}（${fmtPct((i.close / h.cost - 1) * 100)}）</dd></dl>`;
   }
   const kw = h.keywords ? `<div class="xs muted" style="margin-top:4px">關鍵字：${esc(h.keywords)}</div>` : "";
-  return `<div class="box"><div class="chip-head"><h3 style="margin:0">我的持股 <span class="xs muted">只存在這台裝置</span></h3>
+  return `<div class="box"><div class="chip-head"><h3 style="margin:0">我自己的持股 <span class="xs muted">選填，只存在這台裝置</span></h3>
       <button class="ghost sm" data-edit="${esc(s.code)}">✎ 編輯</button></div>
     ${isNum(h.shares) && h.shares > 0 ? `<div class="sm" style="margin-top:4px">${fmt(h.shares, 0)} 股・成本 ${isNum(h.cost) ? fmt(h.cost, 2) : "未填"}</div>` : `<div class="xs muted" style="margin-top:4px">未填＝純追蹤</div>`}
     ${kw}${pl}
@@ -409,12 +428,12 @@ function standardsText() {
       `假偏多封頂：當沖比 >${r.daytrade_warn ?? 40}%（>${r.daytrade_strong ?? 50}% 強警戒）或疑似外資隔日沖時，籌碼總分最多 +${r.cap_score ?? 5}，並提醒隔天開高倒貨風險。`,
       "ETF 與美股籌碼面不適用，不扣分。抓不到的項目顯示資料不足、給 0 分。",
     ]],
-    ["三、總評規則（固定規則，非 AI 判斷）", [
-      "買進標準全部符合才給「買進」（持股中則為「加碼」）：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。",
-      "不符合時為「觀望」，並列出差哪幾項、要看到什麼才重新評估。",
+    ["三、操盤手規則（固定規則，非 AI 判斷）", [
+      "空手時，買進標準全部符合才「買進」1 單位（台股 10 萬元、美股 3,000 美元），以當天收盤價成交：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。不符合就「觀望」，並列出差哪幾項。",
       "跌破月線的股票不會因為籌碼分高就變成買進。",
-      "持股中：跌破停損（成本−2×ATR）→ 賣出；跌破月線且跌破移動停利線 → 賣出；到停利參考或跌破移動停利線 → 減碼；跌破月線且空頭排列、或 RSI>75 → 減碼；其餘 → 持有。",
-      `失效價取近 ${DATA.thresholds.sr_days ?? 10} 日支撐與 2×ATR 停損的較高者。`,
+      "持股中，依序判斷：① 收盤跌破五日線 →「賣出」全部（買進當天不判斷）；② 漲到均價＋2×ATR 或 RSI>75 →「減碼」賣一半，下次加碼前不再減碼；③ 再次符合全部買進標準、且比上次買價高 1×ATR 以上 →「加碼」1 單位，最多買 3 次；④ 其餘「續抱」。",
+      "賣出後回到空手，重新從「觀望」開始判斷。",
+      "只用收盤資料成交；盤中看到的動作是試算，收盤才算數。",
     ]],
     ["四、ATR 停損停利", [
       "停損＝買進價−2×ATR(14)；停利參考＝買進價＋2×ATR(14)；移動停利線＝近 20 日最高收盤價−2×ATR。",
@@ -455,6 +474,63 @@ function renderHeader() {
   } else $("#btn-add").hidden = true;
 }
 
+/* ---------- 模擬操盤 ---------- */
+function money(n, cur) {
+  if (!isNum(n)) return NA;
+  const v = Math.round(n);
+  return `${v > 0 ? "+" : ""}${v.toLocaleString("zh-TW")} ${cur === "US" ? "USD" : "元"}`;
+}
+
+function renderSim() {
+  const el = $("#sim");
+  if (!SIM) { el.innerHTML = `<h2>模擬操盤</h2><div class="empty">還沒有模擬紀錄。下一次排程跑完後會自動回測最近 8 個交易日並開始記帳。</div>`; return; }
+  const st = SIM.stats, cur = st.currency;
+  const names = Object.fromEntries(DATA.stocks.map((s) => [s.code, s]));
+  const pos = Object.entries(SIM.positions);
+  const firstDate = SIM.trades.length ? SIM.trades[0].date : null;
+  const btDates = Object.values((SIM.backtest && SIM.backtest.until) || {});
+  const statCard = (k, v, sub, cls = "") => `<div class="stat"><div class="k">${k}</div><div class="v ${cls}">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
+  const rows = pos.map(([code, p]) => {
+    const s = names[code] || { name: code, market: "TWSE", ind: null };
+    const c = s.ind && s.ind.close;
+    const pct = isNum(c) ? (c / p.avg_cost - 1) * 100 : null;
+    const d = s.ind ? digits(s) : 2;
+    return `<tr><td><b>${esc(s.name)}</b><div class="xs muted">${esc(code)}・${esc(p.entry_date)} 進場</div></td>
+      <td class="r">${fmt(p.shares, 0)}<div class="xs muted">買 ${p.buys} 次${p.reduced ? "・已減碼" : ""}</div></td>
+      <td class="r">${fmt(p.avg_cost, d)}<div class="xs muted">現 ${isNum(c) ? fmt(c, d) : "—"}</div></td>
+      <td class="r ${dirCls(pct)}">${fmtPct(pct, 1)}</td></tr>`;
+  }).join("");
+  const trades = SIM.trades.slice().reverse().map((t) => {
+    const d = t.market === "US" ? 2 : t.price >= 1000 ? 0 : 2;
+    return `<div class="trade"><div class="trade-top"><span><span class="act act-${t.action}">${t.action}</span> <b>${esc(t.name)}</b> <span class="xs muted">${esc(t.code)}</span>${t.backtest ? `<span class="bt">回測</span>` : ""}</span>
+      <span class="xs muted">${esc(t.date)}</span></div>
+      <div class="sm num">${fmt(t.shares, 0)} 股 @ ${fmt(t.price, d)}${isNum(t.pnl) ? `　<span class="${dirCls(t.pnl)}">${money(t.pnl, t.market === "US" ? "US" : "TW")}</span>` : ""}${t.round ? `　<span class="xs ${dirCls(t.round.pct)}">這一輪 ${fmtPct(t.round.pct, 1)}</span>` : ""}</div>
+      <div class="why">${esc(t.reason || "")}</div></div>`;
+  }).join("");
+  el.innerHTML = `<h2><span class="ico">◎</span>模擬操盤</h2>
+    <p class="sub xs muted">網站依「評分標準」的操盤手規則自動下單，全部以收盤價模擬成交，沒有手續費與稅。${btDates.length ? `一開始用最近 8 個交易日回測（到 ${esc(btDates.sort().pop())}），之後每天收盤自動記帳。` : ""}</p>
+    <div class="stat-grid">
+      ${statCard("台股已實現", money(cur.TW.realized, "TW"), `未實現 ${money(cur.TW.unrealized, "TW")}`, dirCls(cur.TW.realized))}
+      ${statCard("美股已實現", money(cur.US.realized, "US"), `未實現 ${money(cur.US.unrealized, "US")}`, dirCls(cur.US.realized))}
+      ${statCard("勝率", st.win_rate === null ? "—" : `${st.win_rate.toFixed(0)}%`, `已完成 ${st.rounds} 輪，賺 ${st.wins} 輪`)}
+      ${statCard("平均每輪報酬", st.avg_round_pct === null ? "—" : fmtPct(st.avg_round_pct, 1), `共 ${st.trades} 筆交易${firstDate ? `，從 ${esc(firstDate)} 起` : ""}`, dirCls(st.avg_round_pct))}
+    </div>
+    <h3 style="margin:16px 0 0">目前持倉（${pos.length}）</h3>
+    ${pos.length ? `<table class="tbl"><thead><tr><th>股票</th><th class="r">股數</th><th class="r">均價</th><th class="r">報酬</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted sm">空手中。</p>`}
+    <h3 style="margin:16px 0 0">交易紀錄</h3>
+    ${trades || `<p class="muted sm">還沒有交易。名單裡沒有股票符合全部買進標準時，操盤手就會一直觀望。</p>`}
+    <p class="xs muted" style="margin-top:14px">樣本很少時勝率沒有參考價值。追蹤參考，非投資建議。</p>`;
+}
+
+document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => {
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  const sim = b.dataset.tab === "sim";
+  $("#view-watch").hidden = sim;
+  $("#view-sim").hidden = !sim;
+  if (sim) renderSim();
+  window.scrollTo(0, 0);
+}));
+
 function renderAll() {
   renderAdvice();
   renderSignals();
@@ -486,6 +562,10 @@ async function load() {
     const r = await fetch("data/watch.json?t=" + Date.now(), { cache: "no-store" });
     if (!r.ok) throw new Error(r.status);
     DATA = await r.json();
+    try {
+      const rs = await fetch("data/sim.json?t=" + Date.now(), { cache: "no-store" });
+      SIM = rs.ok ? await rs.json() : null;
+    } catch { SIM = null; }
   } catch {
     $("#list").innerHTML = `<div class="empty">還沒有資料。<br>第一次排程跑完（或在 GitHub 手動執行一次）後就會出現。</div>`;
     return;

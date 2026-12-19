@@ -126,3 +126,26 @@ def test_chips_attached(tmp_path, monkeypatch):
     assert by["006208"]["chips"] == {"applicable": False, "reason": "ETF 籌碼面不適用"}
     assert by["NVDA"]["chips"]["applicable"] is False
     assert "融資減肥" in by["2330"]["chips"]["insufficient"]
+
+
+def test_snapshots_use_only_past_data(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(build, "CACHE", tmp_path / "bars")
+    bars = _fake_bars(90)
+    monkeypatch.setattr(tw, "fetch_history", lambda c, h, m: (list(bars), "TWSE"))
+    monkeypatch.setattr(build.us, "fetch_history", lambda s, period="8mo": list(bars))
+    monkeypatch.setattr(tw, "intraday_quotes", lambda items: {})
+    d_old, d_new = bars[-3]["date"], bars[-1]["date"]
+    for d, f in ((d_old, 100), (d_new, -100)):
+        p = chipdata.cache_path("TWSE", "insti", d)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"2330": {"foreign": f, "trust": 50, "dealer": 0}}))
+    data = build.build(dt.datetime(2026, 12, 17, 22, 0, tzinfo=TPE))
+    snaps = {s["code"]: s["snapshots"] for s in data["stocks"]}["2330"]
+    assert len(snaps) == build.SIM_DAYS and snaps[-1]["date"] == d_new
+    by = {s["date"]: s for s in snaps}
+    # 回測那天只看得到當天以前的法人資料：外資＋投信同買 15 分；最新一天外資賣超 → 8 分
+    assert by[d_old]["chips"]["total"] == 15 and by[d_old]["chips"]["date"] == d_old
+    assert by[d_new]["chips"]["total"] == 8
+    # 指標也只用到當天以前的 K 棒
+    assert by[d_old]["ind"]["close"] == bars[-3]["close"]

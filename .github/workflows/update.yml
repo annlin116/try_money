@@ -1,11 +1,9 @@
 name: 更新看盤資料
 
 on:
-  schedule:
-    # GitHub 排程用 UTC，而且尖峰時常延遲 5～30 分鐘，所以提早 15 分鐘排。
-    - cron: "45 2 * * 1-5"    # 台北 10:45，週一至週五（盤中版）
-    - cron: "45 13 * * 0-4"   # 台北 21:45，週日至週四（夜間版，收盤後籌碼已公布）
-  workflow_dispatch: {}        # 可在 GitHub 手動按「Run workflow」
+  # 不用 GitHub 內建排程（常延遲好幾小時），改由 cron-job.org 準時呼叫 API 觸發。
+  # 也可以在 GitHub 手動按「Run workflow」。
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -19,9 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -41,6 +39,9 @@ jobs:
 
       - name: 抓資料與計算指標
         run: python -m pipeline.build
+
+      - name: 模擬操盤手記帳
+        run: node pipeline/sim.js
 
       - name: 存回 repo（GitHub Pages 會自動更新）
         run: |
