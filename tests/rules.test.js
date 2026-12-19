@@ -19,19 +19,19 @@ function stock(over = {}) {
   };
   return { ...base, ...over, ind: { ...base.ind, ...(over.ind || {}) }, chips: over.chips === undefined ? base.chips : over.chips };
 }
-const POS = { shares: 950, avg_cost: 105, buys: 1, last_buy_price: 105, reduced: false, entry_date: "2026-12-09", invested: 99750, realized: 0 };
+const POS = { shares: 1000, avg_cost: 105, buys: 1, last_buy_price: 105, reduced: false, entry_date: "2026-12-09", invested: 105000, realized: 0 };
 
 // ---- 沒有持倉 ----
-test("全部符合 → 買進 1 單位（台股 10 萬元）", () => {
+test("全部符合 → 買進 1 張", () => {
   const a = R.trade(stock(), null, TH);
   assert.equal(a.action, "買進");
-  assert.deepEqual(a.exec, { type: "buy", shares: Math.floor(100000 / 105) });
+  assert.deepEqual(a.exec, { type: "buy", shares: 1000 });
   assert.match(a.reason, /五日線 104\.00/);
 });
 
-test("美股 1 單位是 3,000 美元", () => {
+test("美股買進 2 股", () => {
   const a = R.trade(stock({ market: "US", type: "美股個股", chips: { applicable: false } }), null, TH);
-  assert.equal(a.exec.shares, Math.floor(3000 / 105));
+  assert.equal(a.exec.shares, 2);
 });
 
 test("不符合 → 觀望，不下單", () => {
@@ -54,7 +54,7 @@ test("盤中量比不算數 → 觀望", () => {
 test("收盤跌破五日線 → 賣出全部", () => {
   const a = R.trade(stock({ ind: { close: 103.5 } }), POS, TH);
   assert.equal(a.action, "賣出");
-  assert.deepEqual(a.exec, { type: "sell", shares: 950 });
+  assert.deepEqual(a.exec, { type: "sell", shares: 1000 });
 });
 
 test("買進當天跌破五日線不賣", () => {
@@ -62,11 +62,11 @@ test("買進當天跌破五日線不賣", () => {
   assert.equal(a.action, "續抱");
 });
 
-test("漲到成本＋2×ATR → 減碼一半，之後不重複減碼", () => {
+test("漲到成本＋2×ATR → 減碼半張，之後不重複減碼", () => {
   const s = stock({ ind: { close: 109.5, ma: { ma5: 107, ma10: 105, ma20: 100, state: "多頭排列" } } });
   const a = R.trade(s, POS, TH);
   assert.equal(a.action, "減碼");
-  assert.equal(a.exec.shares, 475);
+  assert.equal(a.exec.shares, 500);
   // 已減碼過、也不符合加碼條件（RSI 偏熱）→ 續抱，不會天天減碼
   const s2 = stock({ ind: { close: 109.5, rsi14: 72, ma: { ma5: 107, ma10: 105, ma20: 100, state: "多頭排列" } } });
   assert.equal(R.trade(s2, { ...POS, reduced: true }, TH).action, "續抱");
@@ -184,7 +184,7 @@ test("存股：漲到均價＋2×ATR 減碼一半", () => {
   const p = { ...POS, avg_cost: s.ind.close - 2.5 * s.ind.atr14 };
   const a = R.trade(s, p, TH);
   assert.equal(a.action, "減碼");
-  assert.equal(a.exec.shares, Math.floor(p.shares / 2));
+  assert.equal(a.exec.shares, 500);
 });
 
 const SIM = require("../pipeline/sim.js");
@@ -198,21 +198,21 @@ test("手動新增：取代回測紀錄、只套用一次、之後照規則重�
   const mu = st.trades.filter((t) => t.code === "MU");
   assert.equal(mu[0].date, "2026-12-16");
   assert.equal(mu[0].manual_id, "m1");
-  assert.equal(mu[0].shares, 4);
+  assert.equal(mu[0].shares, 2);
   assert.equal(mu.at(-1).action, "賣出");          // 12/18 收盤跌破五日線
   const n = st.trades.length;
   st = SIM.run({ watch: MUW, snapshots: MUS, state: st, now: "t2", manual: [ADD] });
   assert.equal(st.trades.length, n);
 });
 
-test("手動新增：價格日期留空用最近收盤；單位數決定股數與買進次數", () => {
+test("手動新增：價格日期留空用最近收盤；可指定股數", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: null, now: "t1",
-    manual: [{ id: "m2", op: "add", code: "MU", date: null, price: null, units: 2 }] });
+    manual: [{ id: "m2", op: "add", code: "MU", date: null, price: null, shares: 5 }] });
   const p = st.positions.MU;
   assert.equal(p.entry_date, "2026-12-18");
   assert.equal(p.avg_cost, 725);
-  assert.equal(p.shares, 8);
-  assert.equal(p.buys, 2);
+  assert.equal(p.shares, 5);
+  assert.equal(p.buys, 1);
 });
 
 test("刪除：從 config 拿掉 add 會撤銷那筆和之後的紀錄；remove 會刪掉目前持倉", () => {
@@ -227,4 +227,21 @@ test("刪除：從 config 拿掉 add 會撤銷那筆和之後的紀錄；remove 
   assert.ok(s2.positions.MU);
   s2 = SIM.run({ watch: MUW, snapshots: snaps, state: s2, now: "t2", manual: [{ ...add }, { id: "r1", op: "remove", code: "MU" }] });
   assert.equal(s2.positions.MU, undefined);
+});
+
+test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", () => {
+  const us = { market: "US", type: "美股個股", chips: { applicable: false } };
+  const s = stock({ ...us, ind: { rsi14: 78 } });
+  assert.equal(R.trade(s, { ...POS, shares: 2 }, TH).exec.shares, 1);
+  assert.notEqual(R.trade(s, { ...POS, shares: 1 }, TH).action, "減碼");
+  const p = { ...POS, shares: 2, avg_cost: 103, last_buy_price: 103 };
+  const a = R.trade(stock({ ...us, ind: { close: 105, atr14: 1.5 } }), p, TH);
+  assert.equal(a.action, "加碼");
+  assert.equal(a.exec.shares, 1);
+});
+
+test("帳本版本不同 → 整本重新回測", () => {
+  const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
+  assert.equal(st.version, 2);
+  assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });

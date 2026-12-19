@@ -11,6 +11,7 @@ const path = require("path");
 const R = require("../docs/rules.js");
 
 const ROOT = path.resolve(__dirname, "..");
+const VERSION = 2;   // 2：台股 1 張／半張、美股 2 股／1 股
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
 function readJSON(p, fallback) {
@@ -67,12 +68,11 @@ function applyManual(state, manual, watch, snapshots) {
     dropOpenRound(m.code, date);
     const s = { code: m.code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
       data_date: date, ind: { close: price } };
-    const units = Math.max(1, Math.round(m.units || 1));
-    const shares = units * R.unitShares(s, price);
+    const shares = m.shares > 0 ? Math.round(m.shares) : R.lotShares(s, "buy");
     const act = meta.style === "存股" ? "加碼" : "買進";
-    const why = `手動新增：以 ${price} 買進 ${units} 單位`;
+    const why = `手動新增：以 ${price} 買進 ${shares} 股`;
     const { pos, record } = R.applyExec(null, { action: act, why, exec: { type: "buy", shares } }, s);
-    pos.buys = units;
+    pos.buys = 1;
     pos.manual_id = m.id;
     record.manual = true;
     record.manual_id = m.id;
@@ -87,8 +87,9 @@ function applyManual(state, manual, watch, snapshots) {
 
 function run({ watch, snapshots, state, now, manual }) {
   const th = watch.thresholds;
+  if (state && state.version !== VERSION) state = null;   // 交易規則改過（例如股數），整本重新回測
   const initial = !state;
-  state = state || { version: 1, created_at: now, positions: {}, trades: [], rounds: [], last: {}, processed: {} };
+  state = state || { version: VERSION, created_at: now, positions: {}, trades: [], rounds: [], last: {}, processed: {} };
   if (initial) state.backtest = { note: "第一次執行時用最近幾個收盤日回測", run_at: now, until: {} };
   applyManual(state, manual, watch, snapshots);
 

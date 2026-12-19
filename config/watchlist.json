@@ -110,7 +110,7 @@
     }
   ],
   "_style說明": "style 填「存股」：長期存的 ETF，只做加碼／減碼，不會因為跌破五日線全部賣出",
-  "_trader_manual說明": "操盤手持股的手動紀錄，網站「模擬操盤」分頁的新增／刪除按鈕會改這裡。op=add：以 price 買進 units 單位（1 單位＝台股 10 萬元、美股 3,000 美元），price 或 date 留 null 就用最近一個收盤日的收盤價；op=remove：把這檔目前的持倉整筆刪掉。每筆只套用一次；刪掉一筆 add，帳本裡那筆和之後的紀錄也會跟著撤銷。",
+  "_trader_manual說明": "操盤手持股的手動紀錄，網站「模擬操盤」分頁的新增／刪除按鈕會改這裡。op=add：以 price 買進 shares 股（不填就用預設：台股 1000 股、美股 2 股），price 或 date 留 null 就用最近一個收盤日的收盤價；op=remove：把這檔目前的持倉整筆刪掉。每筆只套用一次；刪掉一筆 add，帳本裡那筆和之後的紀錄也會跟著撤銷。",
   "trader_manual": [
     {
       "id": "m-mu-20261216",
@@ -118,7 +118,7 @@
       "code": "MU",
       "date": "2026-12-16",
       "price": 739.65,
-      "units": 1
+      "shares": 2
     },
     {
       "id": "m-006208-init",
@@ -126,7 +126,7 @@
       "code": "006208",
       "date": null,
       "price": null,
-      "units": 1
+      "shares": 1000
     },
     {
       "id": "m-vt-init",
@@ -134,7 +134,7 @@
       "code": "VT",
       "date": null,
       "price": null,
-      "units": 1
+      "shares": 2
     }
   ]
 }

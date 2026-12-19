@@ -198,3 +198,4 @@ dialog h3 { margin-top: 0; }
 .form-grid .fl { grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
 .del { white-space: nowrap; }
 .tbl td:last-child { width: 1%; }
+.tbl td.r, .tbl th.r { white-space: nowrap; }

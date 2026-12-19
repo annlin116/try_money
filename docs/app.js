@@ -244,7 +244,7 @@ function fillBody(code) {
     </div>
     ${checksBox({ ...a, _code: code })}
     ${chipBox(s)}
-    ${atrBox(s, h)}
+    ${atrBox(s, {})}
     <div class="meta-row"><span>資料 ${esc(dataLabel(s))}・${esc(s.source || "")}</span></div>`;
   drawChart(code);
 }
@@ -386,11 +386,11 @@ function standardsText() {
       "ETF 與美股籌碼面不適用，不扣分。抓不到的項目顯示資料不足、給 0 分。",
     ]],
     ["三、操盤手規則（固定規則，非 AI 判斷）", [
-      "空手時，買進標準全部符合才「買進」1 單位（台股 10 萬元、美股 3,000 美元），以當天收盤價成交：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。不符合就「觀望」，並列出差哪幾項。",
+      "空手時，買進標準全部符合才「買進」（台股 1 張、美股 2 股），以當天收盤價成交：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。不符合就「觀望」，並列出差哪幾項。",
       "跌破月線的股票不會因為籌碼分高就變成買進。",
-      "持股中，依序判斷：① 收盤跌破五日線 →「賣出」全部（買進當天不判斷）；② 漲到均價＋2×ATR 或 RSI>75 →「減碼」賣一半，下次加碼前不再減碼；③ 再次符合全部買進標準、且比上次買價高 1×ATR 以上 →「加碼」1 單位，最多買 3 次；④ 其餘「續抱」。",
+      "持股中，依序判斷：① 收盤跌破五日線 →「賣出」全部（買進當天不判斷）；② 漲到均價＋2×ATR 或 RSI>75 →「減碼」（台股半張、美股 1 股），下次加碼前不再減碼；③ 再次符合全部買進標準、且比上次買價高 1×ATR 以上 →「加碼」（台股半張、美股 1 股），最多買 3 次；④ 其餘「續抱」。",
       "賣出後回到空手，重新從「觀望」開始判斷。",
-      "存股（富邦台50、VT）：長期儲蓄用，不做短線，只有加碼和減碼。符合全部買進標準、且和上次買價差 1×ATR 以上就加碼 1 單位（沒有次數上限）；漲到均價＋2×ATR 或 RSI>75 減碼一半；跌破五日線不賣。",
+      "存股（富邦台50、VT）：長期儲蓄用，不做短線，只有加碼和減碼。符合全部買進標準、且和上次買價差 1×ATR 以上就加碼半張／1 股（沒有次數上限）；漲到均價＋2×ATR 或 RSI>75 減碼半張／1 股；跌破五日線不賣。",
       "只用收盤資料成交；盤中看到的動作是試算，收盤才算數。",
     ]],
     ["四、ATR 停損停利", [
@@ -459,7 +459,7 @@ function renderSim() {
     const pct = isNum(c) ? (c / p.avg_cost - 1) * 100 : null;
     const d = s.ind ? digits(s) : 2;
     return `<tr><td><b>${esc(s.name)}</b>${s.style === "存股" ? ` <span class="tag">存股</span>` : ""}<div class="xs muted">${esc(code)}・${esc(p.entry_date)} 進場</div></td>
-      <td class="r">${fmt(p.shares, 0)}<div class="xs muted">買 ${p.buys} 次${p.reduced ? "・已減碼" : ""}</div></td>
+      <td class="r">${s.market === "US" ? `${fmt(p.shares, 0)} 股` : `${fmt(p.shares / 1000, p.shares % 1000 ? 1 : 0)} 張`}<div class="xs muted">買 ${p.buys} 次${p.reduced ? "・已減碼" : ""}</div></td>
       <td class="r">${fmt(p.avg_cost, d)}<div class="xs muted">現 ${isNum(c) ? fmt(c, d) : "—"}</div></td>
       <td class="r ${dirCls(pct)}">${fmtPct(pct, 1)}</td>
       <td class="r"><button class="ghost sm del" data-del="${esc(code)}" aria-label="刪除 ${esc(s.name)} 的持倉">刪除</button></td></tr>`;
@@ -481,7 +481,7 @@ function renderSim() {
     </div>
     <div class="sec-head" style="margin-top:16px"><h3 style="margin:0">目前持倉（${pos.length}）</h3><button class="pill-btn" id="btn-addpos">＋ 新增持股</button></div>
     ${manageBox()}
-    ${pos.length ? `<table class="tbl"><thead><tr><th>股票</th><th class="r">股數</th><th class="r">均價</th><th class="r">報酬</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted sm">空手中。</p>`}
+    ${pos.length ? `<table class="tbl"><thead><tr><th>股票</th><th class="r">數量</th><th class="r">均價</th><th class="r">報酬</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted sm">空手中。</p>`}
     <h3 style="margin:16px 0 0">交易紀錄</h3>
     ${trades || `<p class="muted sm">還沒有交易。名單裡沒有股票符合全部買進標準時，操盤手就會一直觀望。</p>`}
     <p class="xs muted" style="margin-top:14px">樣本很少時勝率沒有參考價值。追蹤參考，非投資建議。</p>
@@ -514,7 +514,7 @@ function manageBox() {
       <div class="form-grid">
         <label class="full">股票<select id="f-code">${opts}</select></label>
         <label>買進價<input id="f-price" type="number" inputmode="decimal" min="0" step="any" placeholder="必填"></label>
-        <label>單位<input id="f-units" type="number" inputmode="numeric" min="1" step="1" value="1"></label>
+        <label><span id="f-qty-label">數量（張）</span><input id="f-units" type="number" inputmode="decimal" min="0" step="0.5" value="1"></label>
         <div class="fl">模式
           <span class="seg"><label><input type="radio" name="f-style" value="一般" checked> 一般</label><label><input type="radio" name="f-style" value="存股"> 存股（只加減碼）</label></span></div>
         <label class="full">買進日<input id="f-date" type="date" value="${taipeiToday()}"></label>
@@ -574,28 +574,35 @@ function wireManage() {
     const style = s.style === "存股" ? "存股" : "一般";
     form.querySelector(`input[name=f-style][value=${style}]`).checked = true;
     if (s.ind && isNum(s.ind.close) && !$("#f-price").value) $("#f-price").placeholder = `最近收盤 ${s.ind.close}`;
-    $("#f-unit-note").textContent = `1 單位＝${s.market === "US" ? "3,000 美元" : "10 萬元"}，股數會照買進價換算。`;
+    const us = s.market === "US";
+    $("#f-qty-label").textContent = us ? "數量（股）" : "數量（張）";
+    $("#f-units").step = us ? "1" : "0.5";
+    $("#f-units").value = us ? "2" : "1";
+    $("#f-unit-note").textContent = us ? "預設買 2 股；之後加碼、減碼每次 1 股。" : "預設買 1 張（1,000 股）；之後加碼、減碼每次半張。";
   };
   if (form) {
     $("#f-code").onchange = () => { $("#f-price").value = ""; syncForm(); };
     $("#f-cancel").onclick = () => (form.hidden = true);
     $("#f-save").onclick = async () => {
       const msg = $("#f-msg");
-      const code = $("#f-code").value, price = parseFloat($("#f-price").value), units = parseInt($("#f-units").value, 10);
+      const code = $("#f-code").value, price = parseFloat($("#f-price").value);
       const style = form.querySelector("input[name=f-style]:checked").value, date = $("#f-date").value || taipeiToday();
       if (!(price > 0)) { msg.className = "xs down"; msg.textContent = "請填買進價"; return; }
-      if (!(units >= 1)) { msg.className = "xs down"; msg.textContent = "單位至少 1"; return; }
       const s = DATA.stocks.find((x) => x.code === code);
+      const qty = parseFloat($("#f-units").value);
+      const shares = Math.round(s.market === "US" ? qty : qty * 1000);
+      const qtyTxt = s.market === "US" ? `${shares} 股` : `${qty} 張`;
+      if (!(shares >= 1)) { msg.className = "xs down"; msg.textContent = "數量要大於 0"; return; }
       const id = `m-${Date.now().toString(36)}`;
       msg.className = "xs muted"; msg.textContent = "送出中…";
       try {
         await editConfig((cfg) => {
           cfg.trader_manual = cfg.trader_manual || [];
-          cfg.trader_manual.push({ id, op: "add", code, date, price, units });
+          cfg.trader_manual.push({ id, op: "add", code, date, price, shares });
           const st = cfg.stocks.find((x) => x.code === code);
           if (st) { if (style === "存股") st.style = "存股"; else delete st.style; }
-        }, `操盤手新增持股：${s.name} ${price} × ${units} 單位（${style}）`);
-        addPending({ id, kind: "add", text: `新增 ${s.name} ${price} × ${units} 單位（${style}）` });
+        }, `操盤手新增持股：${s.name} ${price} × ${qtyTxt}（${style}）`);
+        addPending({ id, kind: "add", text: `新增 ${s.name} ${price} × ${qtyTxt}（${style}）` });
         renderSim();
       } catch (e) { needToken(msg, e); }
     };

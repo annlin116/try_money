@@ -6,7 +6,8 @@
 (function (root) {
   "use strict";
 
-  const UNIT_AMOUNT = { TW: 100000, US: 3000 }; // 每單位投入金額：台股 10 萬元、美股 3,000 美元
+  // 固定股數：台股買進 1 張、加碼／減碼半張；美股買進 2 股、加碼／減碼 1 股
+  const LOTS = { TW: { buy: 1000, step: 500 }, US: { buy: 2, step: 1 } };
   const MAX_BUYS = 3;                             // 一檔最多買 3 次（首次買進＋加碼 2 次）
 
   const isNum = (n) => typeof n === "number" && isFinite(n);
@@ -120,19 +121,19 @@
       // 存股：只加碼／減碼，不因五日線出場；加碼要和上次買價差 1×ATR 以上（漲或跌都算），沒有次數上限
       const take = holding && isNum(atr) ? pos.avg_cost + 2 * atr : null;
       const hot = isNum(i.rsi14) && i.rsi14 > 75;
-      const half = holding ? Math.floor(pos.shares / 2) : 0;
+      const half = holding && pos.shares > lotShares(s, "reduce") ? lotShares(s, "reduce") : 0;
       const spaced = !holding || (isNum(atr) && Math.abs(close - pos.last_buy_price) >= atr);
       if (holding && !pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
         action = "減碼"; confidence = "中";
         why = isNum(take) && close >= take
-          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，賣一半落袋，剩下繼續存`
-          : `RSI ${i.rsi14.toFixed(0)} 過熱，賣一半，剩下繼續存`;
+          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，減碼 ${half} 股落袋，剩下繼續存`
+          : `RSI ${i.rsi14.toFixed(0)} 過熱，減碼 ${half} 股，剩下繼續存`;
         exec = { type: "reduce", shares: half };
       } else if (allBuy && spaced) {
         action = "加碼"; confidence = burst ? "高" : "中";
-        why = holding ? `存股：再次符合全部買進標準，且和上次買價 ${r2(pos.last_buy_price, d)} 差 1×ATR 以上，加碼 1 單位`
-          : "存股：符合全部買進標準，開始存 1 單位";
-        exec = { type: holding ? "add" : "buy", shares: unitShares(s, close) };
+        why = holding ? `存股：再次符合全部買進標準，且和上次買價 ${r2(pos.last_buy_price, d)} 差 1×ATR 以上，加碼 ${lotShares(s, "add")} 股`
+          : `存股：符合全部買進標準，開始存 ${lotShares(s, "buy")} 股`;
+        exec = { type: holding ? "add" : "buy", shares: lotShares(s, holding ? "add" : "buy") };
       } else if (holding) {
         action = "續抱"; confidence = "中";
         why = allBuy ? `存股：離上次買價 ${r2(pos.last_buy_price, d)} 不到 1×ATR，先不加碼` : "存股：長期持有，不做短線";
@@ -142,12 +143,12 @@
         why = `存股：等符合全部買進標準再開始存。未符合：${checks.filter((c) => !c.ok).map((c) => c.miss).join("、")}`;
       }
       if (holding) why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg((close / pos.avg_cost - 1) * 100)}）`;
-      trigger = holding && isNum(take) && action !== "減碼" ? `漲到 ${r2(take, d)} 或 RSI>75 減碼一半` : null;
+      trigger = holding && isNum(take) && action !== "減碼" ? `漲到 ${r2(take, d)} 或 RSI>75 減碼 ${lotShares(s, "reduce")} 股` : null;
     } else if (holding) {
       const entryDay = pos.entry_date === s.data_date;
       const take = isNum(atr) ? pos.avg_cost + 2 * atr : null;
       const hot = isNum(i.rsi14) && i.rsi14 > 75;
-      const half = Math.floor(pos.shares / 2);
+      const half = pos.shares > lotShares(s, "reduce") ? lotShares(s, "reduce") : 0;
       if (isNum(ma5) && close < ma5 && !entryDay) {
         action = "賣出"; confidence = "高";
         why = `收盤 ${r2(close, d)} 跌破五日線 ${ma5Txt}，全部出場`;
@@ -155,13 +156,13 @@
       } else if (!pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
         action = "減碼"; confidence = "中";
         why = isNum(take) && close >= take
-          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，先賣一半落袋`
-          : `RSI ${i.rsi14.toFixed(0)} 過熱，先賣一半`;
+          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，先減碼 ${half} 股落袋`
+          : `RSI ${i.rsi14.toFixed(0)} 過熱，先減碼 ${half} 股`;
         exec = { type: "reduce", shares: half };
       } else if (allBuy && pos.buys < MAX_BUYS && isNum(atr) && close >= pos.last_buy_price + atr) {
         action = "加碼"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
         why = `再次符合全部買進標準，且比上次買價 ${r2(pos.last_buy_price, d)} 高 1×ATR 以上（第 ${pos.buys + 1} 次買進）`;
-        exec = { type: "add", shares: unitShares(s, close) };
+        exec = { type: "add", shares: lotShares(s, "add") };
       } else {
         action = "續抱";
         confidence = isNum(ma5) && close < ma5 * 1.01 ? "低" : "中";
@@ -172,8 +173,8 @@
       why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg(pnl)}）`;
     } else if (allBuy) {
       action = "買進"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
-      why = "符合全部買進標準，以收盤價買進 1 單位";
-      exec = { type: "buy", shares: unitShares(s, close) };
+      why = `符合全部買進標準，以收盤價買進 ${lotShares(s, "buy")} 股`;
+      exec = { type: "buy", shares: lotShares(s, "buy") };
       if (ma5Txt) trigger = `買進後收盤跌破五日線就賣出（目前五日線 ${ma5Txt}）`;
     } else {
       action = "觀望";
@@ -191,8 +192,8 @@
       trigger, invalidate, warnings, checks, passed, total: checks.length, exec };
   }
 
-  function unitShares(s, price) {
-    return Math.max(1, Math.floor(UNIT_AMOUNT[currency(s)] / price));
+  function lotShares(s, kind) {
+    return LOTS[currency(s)][kind === "buy" ? "buy" : "step"];
   }
 
   /** 把 exec 套到持倉上，回傳 {pos, record}。sim.js 和測試共用。 */
@@ -266,7 +267,7 @@
   }
 
   const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, digits,
-    unitShares, UNIT_AMOUNT, MAX_BUYS };
+    lotShares, LOTS, MAX_BUYS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Rules = api;
 })(typeof window !== "undefined" ? window : globalThis);
