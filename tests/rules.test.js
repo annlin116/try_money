@@ -157,3 +157,74 @@ test("overview：今天賣出的不算持有", () => {
   assert.match(o.text, /操盤手目前空手/);
   assert.match(o.text, /賣出：台積電（2330）/);
 });
+
+test("存股：跌破五日線不賣，只續抱", () => {
+  const s = stock({ style: "存股", ind: { close: 103.5 } });
+  const a = R.trade(s, POS, TH);
+  assert.equal(a.action, "續抱");
+  assert.equal(a.exec, null);
+});
+
+test("存股：空手且全符合 → 加碼（開始存），不是買進", () => {
+  const a = R.trade(stock({ style: "存股" }), null, TH);
+  assert.equal(a.action, "加碼");
+  assert.equal(a.exec.type, "buy");
+});
+
+test("存股：離上次買價不到 1×ATR 不加碼；跌超過 1×ATR 也能加碼；沒有 3 次上限", () => {
+  const s = stock({ style: "存股" });
+  const near = { ...POS, last_buy_price: s.ind.close - 0.5, buys: 5 };
+  assert.equal(R.trade(s, near, TH).action, "續抱");
+  const dip = { ...POS, last_buy_price: s.ind.close + 5, avg_cost: s.ind.close + 5, buys: 5 };
+  assert.equal(R.trade(s, dip, TH).action, "加碼");
+});
+
+test("存股：漲到均價＋2×ATR 減碼一半", () => {
+  const s = stock({ style: "存股" });
+  const p = { ...POS, avg_cost: s.ind.close - 2.5 * s.ind.atr14 };
+  const a = R.trade(s, p, TH);
+  assert.equal(a.action, "減碼");
+  assert.equal(a.exec.shares, Math.floor(p.shares / 2));
+});
+
+const SIM = require("../pipeline/sim.js");
+const MUW = { thresholds: TH, stocks: [{ code: "MU", name: "美光", type: "美股個股", market: "US" }] };
+const mkSnap = (date, close, ma5) => ({ date, ind: { ...stock().ind, close, ma: { ...stock().ind.ma, ma5 } }, chips: { applicable: false } });
+const MUS = { MU: [mkSnap("2026-12-15", 700, 690), mkSnap("2026-12-16", 739.65, 720), mkSnap("2026-12-17", 745, 730), mkSnap("2026-12-18", 725, 735)] };
+const ADD = { id: "m1", op: "add", code: "MU", date: "2026-12-16", price: 739.65, units: 1 };
+
+test("手動新增：取代回測紀錄、只套用一次、之後照規則重跑", () => {
+  let st = SIM.run({ watch: MUW, snapshots: MUS, state: null, now: "t1", manual: [ADD] });
+  const mu = st.trades.filter((t) => t.code === "MU");
+  assert.equal(mu[0].date, "2026-12-16");
+  assert.equal(mu[0].manual_id, "m1");
+  assert.equal(mu[0].shares, 4);
+  assert.equal(mu.at(-1).action, "賣出");          // 12/18 收盤跌破五日線
+  const n = st.trades.length;
+  st = SIM.run({ watch: MUW, snapshots: MUS, state: st, now: "t2", manual: [ADD] });
+  assert.equal(st.trades.length, n);
+});
+
+test("手動新增：價格日期留空用最近收盤；單位數決定股數與買進次數", () => {
+  const st = SIM.run({ watch: MUW, snapshots: MUS, state: null, now: "t1",
+    manual: [{ id: "m2", op: "add", code: "MU", date: null, price: null, units: 2 }] });
+  const p = st.positions.MU;
+  assert.equal(p.entry_date, "2026-12-18");
+  assert.equal(p.avg_cost, 725);
+  assert.equal(p.shares, 8);
+  assert.equal(p.buys, 2);
+});
+
+test("刪除：從 config 拿掉 add 會撤銷那筆和之後的紀錄；remove 會刪掉目前持倉", () => {
+  const add = { ...ADD, date: "2026-12-17", price: 745 };
+  let st = SIM.run({ watch: MUW, snapshots: MUS, state: null, now: "t1", manual: [add] });
+  st = SIM.run({ watch: MUW, snapshots: MUS, state: st, now: "t2", manual: [] });
+  assert.equal(st.trades.filter((t) => t.code === "MU" && t.date >= "2026-12-17").length, 0);
+  assert.equal(st.positions.MU, undefined);
+  assert.ok(!st.manual_applied.includes("m1"));
+  const snaps = { MU: [mkSnap("2026-12-17", 745, 730), mkSnap("2026-12-18", 750, 735)] };
+  let s2 = SIM.run({ watch: MUW, snapshots: snaps, state: null, now: "t1", manual: [{ ...add }] });
+  assert.ok(s2.positions.MU);
+  s2 = SIM.run({ watch: MUW, snapshots: snaps, state: s2, now: "t2", manual: [{ ...add }, { id: "r1", op: "remove", code: "MU" }] });
+  assert.equal(s2.positions.MU, undefined);
+});

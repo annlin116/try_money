@@ -84,7 +84,9 @@ token 用 fine-grained、只開 try_money 的 Actions 讀寫權限；到期前�
 - 帳本在 `docs/data/sim.json`，每天收盤版跑完後記帳；第一次執行會用最近 8 個交易日回測，那些交易標「回測」
 - 每天的指標與籌碼快照在 `docs/data/snapshots.json`（只用當天以前的資料，不偷看未來）
 - 想重來：刪掉 `docs/data/sim.json` 再跑一次 workflow
-- 網頁上「我自己的持股」只用來算你自己的損益，跟操盤手無關，存在你的瀏覽器裡
+- 存股模式（`style: "存股"`）：只加碼／減碼，跌破五日線不賣
+- 手動新增／刪除持股：網站「模擬操盤」分頁的按鈕會改 `config/watchlist.json` 的 `trader_manual`，GitHub 收到後自動重跑（workflow 有 `push` 觸發，只看這個檔案）
+- 按鈕需要 GitHub 金鑰：fine-grained token，只選 try_money，Contents: Read and write。存在你那台裝置的瀏覽器，朋友看不到也用不了
 
 ## 資料來源與限制
 

@@ -115,7 +115,35 @@
     let action, confidence, why, exec = null, trigger = null, invalidate = null;
     const ma5Txt = isNum(ma5) ? r2(ma5, d) : null;
 
-    if (holding) {
+    const core = s.style === "存股";
+    if (core) {
+      // 存股：只加碼／減碼，不因五日線出場；加碼要和上次買價差 1×ATR 以上（漲或跌都算），沒有次數上限
+      const take = holding && isNum(atr) ? pos.avg_cost + 2 * atr : null;
+      const hot = isNum(i.rsi14) && i.rsi14 > 75;
+      const half = holding ? Math.floor(pos.shares / 2) : 0;
+      const spaced = !holding || (isNum(atr) && Math.abs(close - pos.last_buy_price) >= atr);
+      if (holding && !pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
+        action = "減碼"; confidence = "中";
+        why = isNum(take) && close >= take
+          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，賣一半落袋，剩下繼續存`
+          : `RSI ${i.rsi14.toFixed(0)} 過熱，賣一半，剩下繼續存`;
+        exec = { type: "reduce", shares: half };
+      } else if (allBuy && spaced) {
+        action = "加碼"; confidence = burst ? "高" : "中";
+        why = holding ? `存股：再次符合全部買進標準，且和上次買價 ${r2(pos.last_buy_price, d)} 差 1×ATR 以上，加碼 1 單位`
+          : "存股：符合全部買進標準，開始存 1 單位";
+        exec = { type: holding ? "add" : "buy", shares: unitShares(s, close) };
+      } else if (holding) {
+        action = "續抱"; confidence = "中";
+        why = allBuy ? `存股：離上次買價 ${r2(pos.last_buy_price, d)} 不到 1×ATR，先不加碼` : "存股：長期持有，不做短線";
+      } else {
+        action = "觀望";
+        confidence = below || bear ? "高" : "中";
+        why = `存股：等符合全部買進標準再開始存。未符合：${checks.filter((c) => !c.ok).map((c) => c.miss).join("、")}`;
+      }
+      if (holding) why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg((close / pos.avg_cost - 1) * 100)}）`;
+      trigger = holding && isNum(take) && action !== "減碼" ? `漲到 ${r2(take, d)} 或 RSI>75 減碼一半` : null;
+    } else if (holding) {
       const entryDay = pos.entry_date === s.data_date;
       const take = isNum(atr) ? pos.avg_cost + 2 * atr : null;
       const hot = isNum(i.rsi14) && i.rsi14 > 75;
@@ -156,7 +184,7 @@
       else if (need.length) trigger = `補足：${need.map((c) => c.label).join("、")}`;
       if (trap && trigger) trigger += "；當沖比降到 40% 以下";
     }
-    if (below && chipTotal !== null && chipTotal >= 15 && action === "觀望") {
+    if (!core && below && chipTotal !== null && chipTotal >= 15 && action === "觀望") {
       warnings.push("籌碼分高但跌破月線，不能只靠籌碼轉買進");
     }
     return { action, confidence, holding, reason: `${facts(s, th).join("；")}。${why}。`, why,
@@ -202,7 +230,7 @@
     const hot = valid.filter((x) => isNum(x.s.ind.rsi14) && x.s.ind.rsi14 > 75);
     const by = (acts) => valid.filter((x) => acts.includes(x.a.action));
     const name = (x) => `${x.s.name}（${x.s.code}）`;
-    const holding = valid.filter((x) => ["減碼", "加碼", "續抱"].includes(x.a.action));  // 今天賣出的已不算持有
+    const holding = valid.filter((x) => x.a.holding && x.a.action !== "賣出");  // 今天賣出的已不算持有
     const near = by(["觀望"]).filter((x) => x.a.total && x.a.passed === x.a.total - 1);
     const lines = [];
     lines.push(`名單 ${valid.length} 檔中 ${above} 檔站上月線${above * 2 < valid.length ? "，多數在月線下，整體偏保守" : "，過半站上月線"}。`);

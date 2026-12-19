@@ -1,8 +1,10 @@
 "use strict";
-/* 看盤前端：讀 data/watch.json；總評由 rules.js 的固定規則產生；持股只存在 localStorage。 */
+/* 看盤前端：讀 data/watch.json 與 data/sim.json；操盤手規則在 rules.js。
+ * 操盤手持股的新增／刪除：用存在這台裝置的 GitHub 金鑰改 config/watchlist.json，GitHub 收到後會自動重跑。 */
 
 const NA = '<span class="muted">資料不足</span>';
-const HKEY = "holdings_v1";
+const TKEY = "gh_token_v1";      // GitHub 金鑰，只存在這台裝置
+const PKEY = "pending_ops_v1";   // 已送出、還沒反映到帳本的操作
 let DATA = null;
 const charts = new Map();
 const open = new Set();
@@ -31,9 +33,8 @@ const dirCls = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "up" : "down");
 const arrow = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "↗" : "↘");
 const digits = (s) => Rules.digits(s);
 const mktLabel = (s) => (s.market === "US" ? "美股" : s.market === "TPEx" ? "台股上櫃" : "台股上市");
-const loadH = () => store.get(HKEY, {});
 const th = () => ({ volume_confirm: DATA.thresholds.volume_confirm, volume_burst: parseFloat(store.get("burst", DATA.thresholds.volume_burst)) });
-// 「持股」指操盤手的持倉（大家看到的都一樣）；你自己填的股數成本只用來算你的損益
+// 「持股」指操盤手的持倉（大家看到的都一樣）
 const simPos = (code) => (SIM && SIM.positions && SIM.positions[code]) || null;
 const holds = (code) => !!simPos(code);
 
@@ -73,7 +74,7 @@ applyTheme(store.get("theme", "dark"));
 
 /* ---------- 今日操作建議 ---------- */
 function renderAdvice() {
-  const T = th(), H = loadH();
+  const T = th();
   const stocks = DATA.stocks.filter((s) => s.ind);
   const items = stocks.map((s) => ({ s, a: actionFor(s) }));
   const ov = Rules.overview(items);
@@ -101,7 +102,7 @@ function adviceCard(s, a) {
   return `<div class="adv" data-code="${esc(s.code)}">
     <div class="adv-head"><span class="act act-${a.action}">${a.action}</span>
       <span class="adv-name">${esc(s.name)}</span><span class="adv-code">${esc(s.code)}</span>
-      <span class="adv-meta">${a.action === "賣出" ? "今天出場" : a.action === "買進" ? "今天進場" : a.holding ? "操盤手持有" : "空手"}・信心${a.confidence}</span>${a.preview ? `<span class="preview">${esc(a.preview)}</span>` : ""}</div>
+      <span class="adv-meta">${s.style === "存股" ? "存股・" : ""}${a.action === "賣出" ? "今天出場" : a.action === "買進" ? "今天進場" : a.holding ? "操盤手持有" : "空手"}・信心${a.confidence}</span>${a.preview ? `<span class="preview">${esc(a.preview)}</span>` : ""}</div>
     <p>${esc(a.reason)}</p>
     ${a.warnings.map((w) => `<div class="w">⚠ ${esc(w)}</div>`).join("")}
     ${a.trigger || a.invalidate ? `<p class="when">${a.trigger ? `觸發：${esc(a.trigger)}` : ""}${a.trigger && a.invalidate ? "；" : ""}${a.invalidate ? esc(a.invalidate) : ""}</p>` : ""}
@@ -145,11 +146,11 @@ function visibleStocks() {
 function renderList() {
   for (const [, c] of charts) c.remove();
   charts.clear();
-  const T = th(), H = loadH();
+  const T = th();
   const list = visibleStocks();
   $("#list-title").textContent = `追蹤名單（${DATA.stocks.length}）`;
   if (!list.length) {
-    $("#list").innerHTML = `<div class="empty">${filter === "hold" ? "還沒有填持股。點開任一檔，在「我的持股」按編輯填股數和成本。" : "沒有符合的股票"}</div>`;
+    $("#list").innerHTML = `<div class="empty">${filter === "hold" ? "操盤手目前空手。" : "沒有符合的股票"}</div>`;
     return;
   }
   $("#list").innerHTML = list.map((s) => stockCard(s, actionFor(s), T)).join("");
@@ -221,7 +222,6 @@ function openCard(code) {
 function fillBody(code) {
   const s = DATA.stocks.find((x) => x.code === code);
   const el = document.getElementById("card-" + code).querySelector(".card-body");
-  const H = loadH(), h = H[code] || {};
   const a = actionFor(s);
   const i = s.ind, d = digits(s);
   const ml = i && i.month_line, ma = i && i.ma, sr = i && i.sr;
@@ -245,9 +245,7 @@ function fillBody(code) {
     ${checksBox({ ...a, _code: code })}
     ${chipBox(s)}
     ${atrBox(s, h)}
-    ${holdingBox(s, h)}
     <div class="meta-row"><span>資料 ${esc(dataLabel(s))}・${esc(s.source || "")}</span></div>`;
-  wireHolding(code);
   drawChart(code);
 }
 
@@ -368,47 +366,6 @@ function atrBox(s, h) {
     ${alerts.join("")}</div>`;
 }
 
-function holdingBox(s, h) {
-  const i = s.ind;
-  let pl = "";
-  if (isNum(h.shares) && h.shares > 0 && isNum(h.cost) && h.cost > 0 && i && isNum(i.close)) {
-    const pnl = (i.close - h.cost) * h.shares;
-    const unit = s.market === "US" ? "USD" : "TWD";
-    pl = `<dl class="kv" style="margin-top:8px">
-      <dt>市值</dt><dd>${fmt(h.shares * i.close, 0)} ${unit}</dd>
-      <dt>未實現損益</dt><dd class="${dirCls(pnl)}">${fmt(pnl, 0)} ${unit}（${fmtPct((i.close / h.cost - 1) * 100)}）</dd></dl>`;
-  }
-  const kw = h.keywords ? `<div class="xs muted" style="margin-top:4px">關鍵字：${esc(h.keywords)}</div>` : "";
-  return `<div class="box"><div class="chip-head"><h3 style="margin:0">我自己的持股 <span class="xs muted">選填，只存在這台裝置</span></h3>
-      <button class="ghost sm" data-edit="${esc(s.code)}">✎ 編輯</button></div>
-    ${isNum(h.shares) && h.shares > 0 ? `<div class="sm" style="margin-top:4px">${fmt(h.shares, 0)} 股・成本 ${isNum(h.cost) ? fmt(h.cost, 2) : "未填"}</div>` : `<div class="xs muted" style="margin-top:4px">未填＝純追蹤</div>`}
-    ${kw}${pl}
-    <div class="hold-form" hidden>
-      <div class="form-grid">
-        <label>股數<input data-k="shares" type="number" inputmode="decimal" min="0" value="${esc(h.shares ?? "")}"></label>
-        <label>平均成本<input data-k="cost" type="number" inputmode="decimal" min="0" step="any" value="${esc(h.cost ?? "")}"></label>
-        <label class="full">關鍵字（股癌話題比對用，逗號分隔）<input data-k="keywords" value="${esc(h.keywords ?? "")}" placeholder="例：記憶體, DRAM"></label>
-        <label class="full">備註<input data-k="note" value="${esc(h.note ?? "")}"></label>
-      </div>
-      <div class="row-end"><button class="ghost" data-clear>清除</button><button data-save>儲存</button></div>
-    </div></div>`;
-}
-
-function wireHolding(code) {
-  const card = document.getElementById("card-" + code);
-  const form = card.querySelector(".hold-form");
-  card.querySelector("[data-edit]").onclick = () => (form.hidden = !form.hidden);
-  const val = (k) => form.querySelector(`[data-k="${k}"]`).value.trim();
-  const num = (k) => { const x = parseFloat(val(k)); return isFinite(x) ? x : null; };
-  form.querySelector("[data-save]").onclick = () => {
-    const all = loadH();
-    all[code] = { shares: num("shares"), cost: num("cost"), keywords: val("keywords"), note: val("note") };
-    if (!store.set(HKEY, all)) alert("這個瀏覽器不允許儲存（可能是無痕模式）");
-    renderAll();
-  };
-  form.querySelector("[data-clear]").onclick = () => { const all = loadH(); delete all[code]; store.set(HKEY, all); renderAll(); };
-}
-
 /* ---------- 評分標準 ---------- */
 function standardsText() {
   const t = th(), r = DATA.chip_rules || {};
@@ -433,6 +390,7 @@ function standardsText() {
       "跌破月線的股票不會因為籌碼分高就變成買進。",
       "持股中，依序判斷：① 收盤跌破五日線 →「賣出」全部（買進當天不判斷）；② 漲到均價＋2×ATR 或 RSI>75 →「減碼」賣一半，下次加碼前不再減碼；③ 再次符合全部買進標準、且比上次買價高 1×ATR 以上 →「加碼」1 單位，最多買 3 次；④ 其餘「續抱」。",
       "賣出後回到空手，重新從「觀望」開始判斷。",
+      "存股（富邦台50、VT）：長期儲蓄用，不做短線，只有加碼和減碼。符合全部買進標準、且和上次買價差 1×ATR 以上就加碼 1 單位（沒有次數上限）；漲到均價＋2×ATR 或 RSI>75 減碼一半；跌破五日線不賣。",
       "只用收盤資料成交；盤中看到的動作是試算，收盤才算數。",
     ]],
     ["四、ATR 停損停利", [
@@ -444,7 +402,7 @@ function standardsText() {
 
 function renderStandards() {
   const secs = standardsText();
-  $("#standards").innerHTML = `<h2><span class="ico">▤</span>評分標準（給朋友看）</h2>
+  $("#standards").innerHTML = `<h2><span class="ico">▤</span>評分標準</h2>
     <p class="sub xs muted">網站實際使用的規則</p>
     ${secs.map(([h, items]) => `<h3>${esc(h)}</h3><ul>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`).join("")}
     <div class="std-actions"><button id="btn-copy-std" class="pill-btn">⧉ 複製標準文字</button></div>
@@ -470,7 +428,7 @@ function renderHeader() {
   const repo = location.pathname.split("/").filter(Boolean)[0];
   if (location.hostname.endsWith("github.io") && repo) {
     $("#btn-add").href = `https://github.com/${owner}/${repo}/edit/main/config/watchlist.json`;
-    $("#btn-add").title = "在 GitHub 編輯名單，存檔後到 Actions 手動跑一次";
+    $("#btn-add").title = "在 GitHub 編輯名單，存檔後會自動重跑";
   } else $("#btn-add").hidden = true;
 }
 
@@ -483,7 +441,12 @@ function money(n, cur) {
 
 function renderSim() {
   const el = $("#sim");
-  if (!SIM) { el.innerHTML = `<h2>模擬操盤</h2><div class="empty">還沒有模擬紀錄。下一次排程跑完後會自動回測最近 8 個交易日並開始記帳。</div>`; return; }
+  if (!SIM) {
+    el.innerHTML = `<h2>模擬操盤</h2><div class="empty">還沒有模擬紀錄。下一次排程跑完後會自動回測最近 8 個交易日並開始記帳。</div>
+      <div class="sec-head"><span></span><button class="pill-btn" id="btn-addpos">＋ 新增持股</button></div>${manageBox()}
+      <details class="xs muted" style="margin-top:10px"><summary>管理設定（GitHub 金鑰）</summary>${tokenBox()}</details>`;
+    wireManage(); return;
+  }
   const st = SIM.stats, cur = st.currency;
   const names = Object.fromEntries(DATA.stocks.map((s) => [s.code, s]));
   const pos = Object.entries(SIM.positions);
@@ -495,14 +458,15 @@ function renderSim() {
     const c = s.ind && s.ind.close;
     const pct = isNum(c) ? (c / p.avg_cost - 1) * 100 : null;
     const d = s.ind ? digits(s) : 2;
-    return `<tr><td><b>${esc(s.name)}</b><div class="xs muted">${esc(code)}・${esc(p.entry_date)} 進場</div></td>
+    return `<tr><td><b>${esc(s.name)}</b>${s.style === "存股" ? ` <span class="tag">存股</span>` : ""}<div class="xs muted">${esc(code)}・${esc(p.entry_date)} 進場</div></td>
       <td class="r">${fmt(p.shares, 0)}<div class="xs muted">買 ${p.buys} 次${p.reduced ? "・已減碼" : ""}</div></td>
       <td class="r">${fmt(p.avg_cost, d)}<div class="xs muted">現 ${isNum(c) ? fmt(c, d) : "—"}</div></td>
-      <td class="r ${dirCls(pct)}">${fmtPct(pct, 1)}</td></tr>`;
+      <td class="r ${dirCls(pct)}">${fmtPct(pct, 1)}</td>
+      <td class="r"><button class="ghost sm del" data-del="${esc(code)}" aria-label="刪除 ${esc(s.name)} 的持倉">刪除</button></td></tr>`;
   }).join("");
   const trades = SIM.trades.slice().reverse().map((t) => {
     const d = t.market === "US" ? 2 : t.price >= 1000 ? 0 : 2;
-    return `<div class="trade"><div class="trade-top"><span><span class="act act-${t.action}">${t.action}</span> <b>${esc(t.name)}</b> <span class="xs muted">${esc(t.code)}</span>${t.backtest ? `<span class="bt">回測</span>` : ""}</span>
+    return `<div class="trade"><div class="trade-top"><span><span class="act act-${t.action}">${t.action}</span> <b>${esc(t.name)}</b> <span class="xs muted">${esc(t.code)}</span>${t.manual ? `<span class="bt">補登</span>` : t.backtest ? `<span class="bt">回測</span>` : ""}</span>
       <span class="xs muted">${esc(t.date)}</span></div>
       <div class="sm num">${fmt(t.shares, 0)} 股 @ ${fmt(t.price, d)}${isNum(t.pnl) ? `　<span class="${dirCls(t.pnl)}">${money(t.pnl, t.market === "US" ? "US" : "TW")}</span>` : ""}${t.round ? `　<span class="xs ${dirCls(t.round.pct)}">這一輪 ${fmtPct(t.round.pct, 1)}</span>` : ""}</div>
       <div class="why">${esc(t.reason || "")}</div></div>`;
@@ -515,11 +479,156 @@ function renderSim() {
       ${statCard("勝率", st.win_rate === null ? "—" : `${st.win_rate.toFixed(0)}%`, `已完成 ${st.rounds} 輪，賺 ${st.wins} 輪`)}
       ${statCard("平均每輪報酬", st.avg_round_pct === null ? "—" : fmtPct(st.avg_round_pct, 1), `共 ${st.trades} 筆交易${firstDate ? `，從 ${esc(firstDate)} 起` : ""}`, dirCls(st.avg_round_pct))}
     </div>
-    <h3 style="margin:16px 0 0">目前持倉（${pos.length}）</h3>
-    ${pos.length ? `<table class="tbl"><thead><tr><th>股票</th><th class="r">股數</th><th class="r">均價</th><th class="r">報酬</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted sm">空手中。</p>`}
+    <div class="sec-head" style="margin-top:16px"><h3 style="margin:0">目前持倉（${pos.length}）</h3><button class="pill-btn" id="btn-addpos">＋ 新增持股</button></div>
+    ${manageBox()}
+    ${pos.length ? `<table class="tbl"><thead><tr><th>股票</th><th class="r">股數</th><th class="r">均價</th><th class="r">報酬</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted sm">空手中。</p>`}
     <h3 style="margin:16px 0 0">交易紀錄</h3>
     ${trades || `<p class="muted sm">還沒有交易。名單裡沒有股票符合全部買進標準時，操盤手就會一直觀望。</p>`}
-    <p class="xs muted" style="margin-top:14px">樣本很少時勝率沒有參考價值。追蹤參考，非投資建議。</p>`;
+    <p class="xs muted" style="margin-top:14px">樣本很少時勝率沒有參考價值。追蹤參考，非投資建議。</p>
+    <details class="xs muted" style="margin-top:10px"><summary>管理設定（GitHub 金鑰）</summary>${tokenBox()}</details>`;
+  wireManage();
+}
+
+/* ---------- 操盤手持股管理：改 GitHub 上的 config/watchlist.json ---------- */
+function repoInfo() {
+  const owner = location.hostname.split(".")[0];
+  const repo = location.pathname.split("/").filter(Boolean)[0];
+  return location.hostname.endsWith("github.io") && repo ? { owner, repo } : null;
+}
+const taipeiToday = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+const loadPending = () => store.get(PKEY, []);
+
+/** 已經反映到帳本的待處理操作就清掉。 */
+function prunePending() {
+  const applied = (SIM && SIM.manual_applied) || [];
+  const left = loadPending().filter((p) => (p.kind === "undo" ? applied.includes(p.id) : !applied.includes(p.id)));
+  store.set(PKEY, left);
+  return left;
+}
+
+function manageBox() {
+  const opts = DATA.stocks.map((s) => `<option value="${esc(s.code)}">${esc(s.name)}（${esc(s.code)}）</option>`).join("");
+  const pend = prunePending();
+  return `${pend.length ? `<div class="pending">${pend.map((p) => `<div>⏳ ${esc(p.text)}：已送出，GitHub 跑完（約 3～6 分鐘）後重新整理就會看到</div>`).join("")}</div>` : ""}
+    <div class="box add-form" id="add-form" hidden>
+      <div class="form-grid">
+        <label class="full">股票<select id="f-code">${opts}</select></label>
+        <label>買進價<input id="f-price" type="number" inputmode="decimal" min="0" step="any" placeholder="必填"></label>
+        <label>單位<input id="f-units" type="number" inputmode="numeric" min="1" step="1" value="1"></label>
+        <div class="fl">模式
+          <span class="seg"><label><input type="radio" name="f-style" value="一般" checked> 一般</label><label><input type="radio" name="f-style" value="存股"> 存股（只加減碼）</label></span></div>
+        <label class="full">買進日<input id="f-date" type="date" value="${taipeiToday()}"></label>
+      </div>
+      <p class="xs muted" id="f-unit-note" style="margin:6px 0 0"></p>
+      <p class="xs" id="f-msg" style="margin:6px 0 0"></p>
+      <div class="row-end"><button class="ghost" id="f-cancel">取消</button><button id="f-save">新增</button></div>
+    </div>`;
+}
+
+function tokenBox() {
+  const has = !!store.get(TKEY, "");
+  return `<div style="margin-top:8px">
+    <p style="margin:0 0 6px">新增、刪除持股需要 GitHub 金鑰，只存在這台裝置。朋友沒有金鑰就只能看。${has ? "<b>這台裝置已設定。</b>" : ""}</p>
+    <p style="margin:0 0 6px">到 GitHub → Settings → Developer settings → Fine-grained tokens 建立，Repository access 只選這個 repo，Permissions 的 Contents 設 Read and write。</p>
+    <div class="row-end" style="justify-content:flex-start"><input id="tok" type="password" autocomplete="off" placeholder="貼上 github_pat_…" style="flex:1">
+    <button id="tok-save">儲存</button>${has ? `<button class="ghost" id="tok-clear">清除</button>` : ""}</div>
+    <p id="tok-msg" style="margin:6px 0 0"></p></div>`;
+}
+
+async function editConfig(mutate, message) {
+  const tok = store.get(TKEY, "");
+  const ri = repoInfo();
+  if (!ri) throw new Error("只有放在 GitHub Pages 上的網站才能新增或刪除");
+  if (!tok) throw new Error("NO_TOKEN");
+  const url = `https://api.github.com/repos/${ri.owner}/${ri.repo}/contents/config/watchlist.json`;
+  const headers = { Authorization: `Bearer ${tok}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  const why = (st) => st === 401 ? "金鑰錯誤或已過期，請到「管理設定」重新貼上"
+    : st === 403 || st === 404 ? "金鑰沒有這個 repo 的 Contents 寫入權限"
+    : st === 409 || st === 422 ? "剛好有其他更新同時進來，請再按一次" : `GitHub 回應 ${st}`;
+  const r = await fetch(url + "?ref=main", { headers, cache: "no-store" });
+  if (!r.ok) throw new Error(why(r.status));
+  const j = await r.json();
+  const bin = atob(j.content.replace(/\n/g, ""));
+  const cfg = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+  mutate(cfg);
+  const bytes = new TextEncoder().encode(JSON.stringify(cfg, null, 2) + "\n");
+  let b = ""; for (const x of bytes) b += String.fromCharCode(x);
+  const w = await fetch(url, { method: "PUT", headers, body: JSON.stringify({ message, content: btoa(b), sha: j.sha, branch: "main" }) });
+  if (!w.ok) throw new Error(why(w.status));
+}
+
+function addPending(p) { const l = loadPending(); l.push(p); store.set(PKEY, l); }
+function needToken(msgEl, e) {
+  if (e.message !== "NO_TOKEN") { msgEl.className = "xs down"; msgEl.textContent = e.message; return; }
+  msgEl.className = "xs warn"; msgEl.textContent = "這台裝置還沒設定 GitHub 金鑰，請到最下面「管理設定」貼上。";
+  const d = document.querySelector("#sim details"); if (d) { d.open = true; d.scrollIntoView({ behavior: "smooth" }); }
+}
+
+function wireManage() {
+  const form = $("#add-form");
+  const btn = $("#btn-addpos");
+  if (btn && form) btn.onclick = () => { form.hidden = !form.hidden; syncForm(); };
+  const syncForm = () => {
+    const s = DATA.stocks.find((x) => x.code === $("#f-code").value);
+    if (!s) return;
+    const style = s.style === "存股" ? "存股" : "一般";
+    form.querySelector(`input[name=f-style][value=${style}]`).checked = true;
+    if (s.ind && isNum(s.ind.close) && !$("#f-price").value) $("#f-price").placeholder = `最近收盤 ${s.ind.close}`;
+    $("#f-unit-note").textContent = `1 單位＝${s.market === "US" ? "3,000 美元" : "10 萬元"}，股數會照買進價換算。`;
+  };
+  if (form) {
+    $("#f-code").onchange = () => { $("#f-price").value = ""; syncForm(); };
+    $("#f-cancel").onclick = () => (form.hidden = true);
+    $("#f-save").onclick = async () => {
+      const msg = $("#f-msg");
+      const code = $("#f-code").value, price = parseFloat($("#f-price").value), units = parseInt($("#f-units").value, 10);
+      const style = form.querySelector("input[name=f-style]:checked").value, date = $("#f-date").value || taipeiToday();
+      if (!(price > 0)) { msg.className = "xs down"; msg.textContent = "請填買進價"; return; }
+      if (!(units >= 1)) { msg.className = "xs down"; msg.textContent = "單位至少 1"; return; }
+      const s = DATA.stocks.find((x) => x.code === code);
+      const id = `m-${Date.now().toString(36)}`;
+      msg.className = "xs muted"; msg.textContent = "送出中…";
+      try {
+        await editConfig((cfg) => {
+          cfg.trader_manual = cfg.trader_manual || [];
+          cfg.trader_manual.push({ id, op: "add", code, date, price, units });
+          const st = cfg.stocks.find((x) => x.code === code);
+          if (st) { if (style === "存股") st.style = "存股"; else delete st.style; }
+        }, `操盤手新增持股：${s.name} ${price} × ${units} 單位（${style}）`);
+        addPending({ id, kind: "add", text: `新增 ${s.name} ${price} × ${units} 單位（${style}）` });
+        renderSim();
+      } catch (e) { needToken(msg, e); }
+    };
+  }
+  document.querySelectorAll("#sim [data-del]").forEach((b) => (b.onclick = async () => {
+    const code = b.dataset.del, s = DATA.stocks.find((x) => x.code === code) || { name: code };
+    const p = simPos(code);
+    if (!confirm(`刪除操盤手的 ${s.name} 持倉？這一輪的紀錄會一起刪掉。`)) return;
+    b.disabled = true; b.textContent = "送出中…";
+    const id = `r-${Date.now().toString(36)}`;
+    let undo = null;
+    try {
+      await editConfig((cfg) => {
+        cfg.trader_manual = cfg.trader_manual || [];
+        const k = p && p.manual_id ? cfg.trader_manual.findIndex((m) => m.id === p.manual_id) : -1;
+        if (k >= 0) { undo = p.manual_id; cfg.trader_manual.splice(k, 1); }
+        else cfg.trader_manual.push({ id, op: "remove", code, date: taipeiToday() });
+      }, `操盤手刪除持倉：${s.name}`);
+      addPending(undo ? { id: undo, kind: "undo", text: `刪除 ${s.name}` } : { id, kind: "remove", text: `刪除 ${s.name}` });
+      renderSim();
+    } catch (e) {
+      b.disabled = false; b.textContent = "刪除";
+      const m = document.createElement("p"); b.closest("table").after(m); needToken(m, e);
+    }
+  }));
+  const ts = $("#tok-save");
+  if (ts) ts.onclick = () => {
+    const v = $("#tok").value.trim();
+    if (!/^(github_pat_|ghp_)/.test(v)) { $("#tok-msg").className = "xs down"; $("#tok-msg").textContent = "看起來不是 GitHub 金鑰（應該是 github_pat_ 開頭）"; return; }
+    store.set(TKEY, v); renderSim(); $("#sim details").open = true;
+  };
+  const tc = $("#tok-clear");
+  if (tc) tc.onclick = () => { localStorage.removeItem(TKEY); renderSim(); };
 }
 
 document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => {
@@ -544,18 +653,6 @@ document.querySelectorAll("#filters button").forEach((b) => (b.onclick = () => {
 }));
 $("#sel-sort").onchange = (e) => { sortBy = e.target.value; renderList(); };
 $("#sel-burst").onchange = (e) => { store.set("burst", parseFloat(e.target.value)); renderStandards(); renderAll(); };
-
-$("#btn-holdings").onclick = () => {
-  $("#holdings-json").value = JSON.stringify(loadH(), null, 1);
-  $("#dlg-holdings").showModal();
-};
-$("#btn-import").onclick = () => {
-  try {
-    const obj = JSON.parse($("#holdings-json").value || "{}");
-    if (typeof obj !== "object" || Array.isArray(obj)) throw new Error();
-    store.set(HKEY, obj); $("#dlg-holdings").close(); renderAll();
-  } catch { alert("格式不對，請貼上完整的備份文字"); }
-};
 
 async function load() {
   try {

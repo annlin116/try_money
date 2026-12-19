@@ -82,6 +82,8 @@ def build(now: dt.datetime) -> dict:
     tw_items = []
     for s in ordered(cfg["stocks"]):
         rec = {k: s[k] for k in ("code", "name", "type")}
+        if s.get("style"):
+            rec["style"] = s["style"]
         rec.update(market=s["market"], error=None, data_kind=None, data_time=None, bars=[])
         try:
             if s["market"] == "US":

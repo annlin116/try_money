@@ -4,6 +4,10 @@ on:
   # 不用 GitHub 內建排程（常延遲好幾小時），改由 cron-job.org 準時呼叫 API 觸發。
   # 也可以在 GitHub 手動按「Run workflow」。
   workflow_dispatch: {}
+  # 網站上新增／刪除操盤手持股會改 config/watchlist.json，改了就自動重跑
+  push:
+    branches: [main]
+    paths: [config/watchlist.json]
 
 permissions:
   contents: write
@@ -49,4 +53,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/data cache
           git diff --cached --quiet || git commit -m "data: $(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M')"
+          git pull --rebase --autostash
           git push

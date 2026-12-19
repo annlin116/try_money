@@ -17,18 +17,87 @@ function readJSON(p, fallback) {
   try { return JSON.parse(fs.readFileSync(p, "utf-8")); } catch { return fallback; }
 }
 
-function run({ watch, snapshots, state, now }) {
+/** 手動紀錄（config 的 trader_manual）：
+ *  add：清掉那檔還沒結束的這一輪、以及 date 之後的紀錄，改成手動買進，之後的日子照規則重跑；
+ *  remove：把那檔目前的持倉整筆刪掉；
+ *  已套用過的 add 從 config 被刪掉 → 撤銷那筆和之後的紀錄（之後不自動重跑，回到空手）。 */
+function applyManual(state, manual, watch, snapshots) {
+  state.manual_applied = state.manual_applied || [];
+  const list = (manual || []).filter((m) => m && m.id && m.code);
+  const ids = new Set(list.map((m) => m.id));
+  const dropOpenRound = (code, before) => {
+    const lastSell = state.trades.filter((t) => t.code === code && t.action === "賣出" && (!before || t.date < before))
+      .map((t) => t.date).sort().pop() || "";
+    state.trades = state.trades.filter((t) => t.code !== code || (t.date <= lastSell && (!before || t.date < before)));
+    state.rounds = state.rounds.filter((r) => r.code !== code || (!before || r.exit_date < before));
+    delete state.positions[code];
+    delete state.last[code];
+  };
+
+  for (const id of state.manual_applied.slice()) {
+    if (ids.has(id)) continue;
+    const t0 = state.trades.find((t) => t.manual_id === id);
+    if (t0) {
+      state.trades = state.trades.filter((t) => t.code !== t0.code || t.date < t0.date);
+      state.rounds = state.rounds.filter((r) => r.code !== t0.code || r.entry_date < t0.date);
+      delete state.positions[t0.code];
+      delete state.last[t0.code];
+    }
+    state.manual_applied = state.manual_applied.filter((x) => x !== id);
+  }
+
+  for (const m of list) {
+    if (state.manual_applied.includes(m.id)) continue;
+    const meta = watch.stocks.find((x) => x.code === m.code);
+    if (!meta) continue;
+    if (m.op === "remove") {
+      dropOpenRound(m.code, null);
+      state.manual_applied.push(m.id);
+      continue;
+    }
+    if (m.op !== "add") continue;
+    let { date, price } = m;
+    if (!date || !(price > 0)) {
+      const snaps = (snapshots[m.code] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+      const lastSnap = snaps[snaps.length - 1];
+      if (!lastSnap) continue;                       // 還沒有收盤資料，下次再套用
+      date = date || lastSnap.date;
+      if (!(price > 0)) price = (snaps.find((x) => x.date === date) || lastSnap).ind.close;
+    }
+    dropOpenRound(m.code, date);
+    const s = { code: m.code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
+      data_date: date, ind: { close: price } };
+    const units = Math.max(1, Math.round(m.units || 1));
+    const shares = units * R.unitShares(s, price);
+    const act = meta.style === "存股" ? "加碼" : "買進";
+    const why = `手動新增：以 ${price} 買進 ${units} 單位`;
+    const { pos, record } = R.applyExec(null, { action: act, why, exec: { type: "buy", shares } }, s);
+    pos.buys = units;
+    pos.manual_id = m.id;
+    record.manual = true;
+    record.manual_id = m.id;
+    state.trades.push(record);
+    state.trades.sort((a, b) => a.date.localeCompare(b.date));
+    state.positions[m.code] = pos;
+    state.processed[m.code] = date;
+    state.last[m.code] = { date, action: act, confidence: "中", reason: why + "。", trigger: null, warnings: [] };
+    state.manual_applied.push(m.id);
+  }
+}
+
+function run({ watch, snapshots, state, now, manual }) {
   const th = watch.thresholds;
   const initial = !state;
   state = state || { version: 1, created_at: now, positions: {}, trades: [], rounds: [], last: {}, processed: {} };
   if (initial) state.backtest = { note: "第一次執行時用最近幾個收盤日回測", run_at: now, until: {} };
+  applyManual(state, manual, watch, snapshots);
 
   for (const meta of watch.stocks) {
     const code = meta.code;
     const snaps = (snapshots[code] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
     for (const snap of snaps) {
       if (state.processed[code] && snap.date <= state.processed[code]) continue;
-      const s = { code, name: meta.name, type: meta.type, market: meta.market,
+      const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
         data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips };
       const pos = state.positions[code] || null;
       const a = R.trade(s, pos, th);
@@ -83,11 +152,12 @@ if (require.main === module) {
   if (!watch || !snap) { console.error("找不到 watch.json 或 snapshots.json，先跑 python -m pipeline.build"); process.exit(1); }
   const before = readJSON(path.join(DATA, "sim.json"), null);
   const nTrades = before ? before.trades.length : 0;
-  const state = run({ watch, snapshots: snap.snapshots, state: before, now: watch.generated_at });
+  const cfg = readJSON(path.join(ROOT, "config", "watchlist.json"), {});
+  const state = run({ watch, snapshots: snap.snapshots, state: before, now: watch.generated_at, manual: cfg.trader_manual });
   fs.writeFileSync(path.join(DATA, "sim.json"), JSON.stringify(state));
   const fresh = state.trades.slice(nTrades);
   console.log(`${before ? "" : "（首次執行：回測）"}新交易 ${fresh.length} 筆；持倉 ${state.stats.open_positions} 檔；已完成 ${state.stats.rounds} 輪`);
   for (const t of fresh) console.log(`  ${t.date} ${t.code} ${t.name} ${t.action} ${t.shares} 股 @ ${t.price}${typeof t.pnl === "number" ? `  損益 ${t.pnl.toFixed(0)}` : ""}`);
 }
 
-module.exports = { run, stats };
+module.exports = { run, stats, applyManual };

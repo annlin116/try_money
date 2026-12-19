@@ -14,7 +14,6 @@
   <div class="top-row">
     <h1>大撈一筆</h1>
     <div class="top-actions">
-      <button id="btn-holdings" class="ghost sm">持股備份</button>
       <button id="btn-theme" class="ghost sm" aria-label="切換深淺色">◐</button>
     </div>
   </div>
@@ -69,18 +68,6 @@
 <main id="view-sim" hidden>
   <section id="sim" class="panel"></section>
 </main>
-
-<dialog id="dlg-holdings">
-  <form method="dialog">
-    <h3>持股備份</h3>
-    <p class="xs muted">股數、成本只存在這台裝置的瀏覽器，不會上傳。換手機或清除瀏覽資料前，先複製保存下面這段文字；到新裝置貼上後按「匯入」。</p>
-    <textarea id="holdings-json" rows="8"></textarea>
-    <div class="row-end">
-      <button type="button" id="btn-import">匯入</button>
-      <button value="close">關閉</button>
-    </div>
-  </form>
-</dialog>
 
 <footer class="foot xs muted">
   追蹤參考，非投資建議。所有判斷都由固定規則產生，數字皆標示資料日期；抓不到的資料顯示「資料不足」，不補值。<br>
