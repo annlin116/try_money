@@ -17,7 +17,7 @@ from .tw import num
 
 ROOT = Path(__file__).resolve().parent.parent
 CHIPS = ROOT / "cache" / "chips"
-KEEP_DAYS = 40
+KEEP_DAYS = 75   # 回測分頁要近 3 個月（60 個交易日評分＋往前 8 天），多留一點緩衝
 
 TWSE = {
     "insti": ("https://www.twse.com.tw/rwd/zh/fund/T86", {"selectType": "ALLBUT0999"}),
@@ -204,13 +204,21 @@ def cache_path(market, source, date) -> Path:
     return CHIPS / market / source / f"{date}.json"
 
 
+_DAY_CACHE: dict = {}
+
+
 def load_day(market, source, date):
+    """讀某天某來源的快取。回測會重複讀同一天很多次，所以記在記憶體裡（update() 寫檔時會清掉）。"""
     p = cache_path(market, source, date)
-    return json.loads(p.read_text("utf-8")) if p.exists() else None
+    key = str(p)
+    if key not in _DAY_CACHE:
+        _DAY_CACHE[key] = json.loads(p.read_text("utf-8")) if p.exists() else None
+    return _DAY_CACHE[key]
 
 
 def update(markets: list[str], dates: list[str], log: list) -> None:
     """補齊每個市場、每個來源在 dates 裡缺的日期。失敗記到 log，不中斷。"""
+    _DAY_CACHE.clear()
     for market in markets:
         for source in SOURCES_BY_MARKET.get(market, SOURCES):
             got, missing, errors = 0, [], []
@@ -230,6 +238,7 @@ def update(markets: list[str], dates: list[str], log: list) -> None:
                     continue
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")
+                _DAY_CACHE.pop(str(p), None)
                 got += 1
             _prune(CHIPS / market / source)
             ok = not errors

@@ -149,3 +149,25 @@ def test_snapshots_use_only_past_data(tmp_path, monkeypatch):
     assert by[d_new]["chips"]["total"] == 8
     # 指標也只用到當天以前的 K 棒
     assert by[d_old]["ind"]["close"] == bars[-3]["close"]
+
+
+def test_history_rows_and_chip_window(tmp_path, monkeypatch):
+    """history.json：每列欄位對得上，籌碼窗外的日子 chip=0，窗內是 [total, trap]。"""
+    rows = []
+    import random
+    random.seed(1)
+    p = 100.0
+    d0 = dt.date(2025, 11, 1)
+    bars = []
+    for k in range(320):
+        day = d0 + dt.timedelta(days=k)
+        if day.weekday() >= 5:
+            continue
+        p *= 1 + random.uniform(-0.02, 0.022)
+        bars.append({"date": day.isoformat(), "open": p, "high": p * 1.01, "low": p * 0.99, "close": round(p, 2), "volume": 1000 + k})
+    row = build.history_row(bars, {"applicable": True, "total": 12, "trap": {"triggered": True}})
+    assert len(row) == len(build.HIST_COLS)
+    assert row[0] == bars[-1]["date"] and row[1] == bars[-1]["close"]
+    assert row[-1] == [12, 1]
+    assert build.history_row(bars, None)[-1] == 0
+    assert build.history_row(bars, {"applicable": False})[-1] == 0

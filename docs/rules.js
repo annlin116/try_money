@@ -10,43 +10,86 @@
   const LOTS = { TW: { buy: 1000, step: 500 }, US: { buy: 2, step: 1 } };
   const MAX_BUYS = 3;                             // 一檔最多買 3 次（首次買進＋加碼 2 次）
 
+  /** 可調整的標準（回測分頁可以改；網站和模擬操盤用預設值）。量比門檻預設取 watchlist 的 volume_confirm。 */
+  const DEFAULTS = {
+    month_max: 8,        // 距月線上限 %
+    rsi_lo: 50, rsi_hi: 70,
+    chg5_max: 10,        // 近 5 日漲幅上限 %
+    chip_min: 15,        // 籌碼分門檻
+    use_ma: true, use_vol: true, use_rsi: true, use_chg5: true, use_chips: true,
+    trial: true,         // 只差一項（且距月線那條有過）→ 試單
+    stop_atr: 2,         // 第一段：進場價 − N×ATR
+    be_atr: 2,           // 第二段：帳面獲利 ≥ N×ATR → 停損拉到成本
+    tight_atr: 4,        // 第三段：帳面獲利 ≥ N×ATR …
+    tight_month: 12,     // … 或距月線 > N%
+    trail_atr: 1,        // 第三段：最高收盤 − N×ATR
+    trail_ma5: true,     // 第三段：和五日線取較高
+    take_atr: 2, take_rsi: 75,   // 減碼：漲到成本＋N×ATR 或 RSI > N
+    add_atr: 1,          // 加碼：比上次買價高 N×ATR
+    max_buys: MAX_BUYS,
+  };
+  /** 'YYYY-MM-DD' 是不是週六日（交易所不開，操盤手和回測都不在這天交易）。 */
+  const isWeekend = (d) => { const k = new Date(d + "T00:00:00Z").getUTCDay(); return k === 0 || k === 6; };
+  const params = (th, p) => ({ ...DEFAULTS, vol_min: th.volume_confirm, ...(p || {}) });
+
   const isNum = (n) => typeof n === "number" && isFinite(n);
   const r2 = (n, d) => (isNum(n) ? n.toLocaleString("zh-TW", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—");
   const sg = (n, d = 1) => (isNum(n) ? `${n > 0 ? "+" : ""}${n.toFixed(d)}%` : "—");
   const digits = (s) => (s.market === "US" ? 2 : isNum(s.ind && s.ind.close) && s.ind.close >= 1000 ? 0 : 2);
   const currency = (s) => (s.market === "US" ? "US" : "TW");
 
-  /** 買進標準逐項檢查。 */
-  function buyChecks(s, th) {
+  /** 買進標準逐項檢查。p：可調整的標準（見 DEFAULTS）。 */
+  function buyChecks(s, th, p) {
+    const P = params(th, p);
     const i = s.ind || {};
     const ml = i.month_line, ma = i.ma;
-    const useChips = s.chips && s.chips.applicable;
+    const useChips = P.use_chips && s.chips && s.chips.applicable;
     const c = [];
-    c.push({ key: "month", label: "站上月線且距月線 0～+8%",
-      ok: !!ml && ml.above && ml.dist_pct <= 8,
+    c.push({ key: "month", label: `站上月線且距月線 0～+${P.month_max}%`,
+      ok: !!ml && ml.above && ml.dist_pct <= P.month_max,
       miss: !ml ? "月線資料不足" : !ml.above ? `仍在月線下（${sg(ml.dist_pct)}）` : `距月線 ${sg(ml.dist_pct)} 偏遠，不追高` });
-    c.push({ key: "ma", label: "均線多頭排列或剛轉強",
+    if (P.use_ma) c.push({ key: "ma", label: "均線多頭排列或剛轉強",
       ok: !!ma && (ma.state === "多頭排列" || ma.just_turned_bull),
       miss: ma && ma.state ? `均線${ma.state}` : "均線資料不足" });
     const partial = s.volume_partial;
-    c.push({ key: "vol", label: `量比 ≥${th.volume_confirm}`,
-      ok: !partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_confirm,
+    if (P.use_vol) c.push({ key: "vol", label: `量比 ≥${P.vol_min}`,
+      ok: !partial && isNum(i.volume_ratio) && i.volume_ratio >= P.vol_min,
       miss: partial ? "盤中量未完整，收盤再確認量比" : isNum(i.volume_ratio) ? `量比僅 ${i.volume_ratio.toFixed(2)}` : "量比資料不足" });
-    c.push({ key: "rsi", label: "RSI 50–70",
-      ok: isNum(i.rsi14) && i.rsi14 >= 50 && i.rsi14 <= 70,
-      miss: !isNum(i.rsi14) ? "RSI 資料不足" : i.rsi14 > 75 ? `RSI ${i.rsi14.toFixed(0)} 過熱` : i.rsi14 > 70 ? `RSI ${i.rsi14.toFixed(0)} 偏熱` : `RSI ${i.rsi14.toFixed(0)} 偏弱` });
-    c.push({ key: "chg5", label: "近 5 日漲幅 ≤+10%",
-      ok: isNum(i.chg5_pct) && i.chg5_pct <= 10,
+    if (P.use_rsi) c.push({ key: "rsi", label: `RSI ${P.rsi_lo}–${P.rsi_hi}`,
+      ok: isNum(i.rsi14) && i.rsi14 >= P.rsi_lo && i.rsi14 <= P.rsi_hi,
+      miss: !isNum(i.rsi14) ? "RSI 資料不足" : i.rsi14 > P.rsi_hi ? `RSI ${i.rsi14.toFixed(0)} 偏熱` : `RSI ${i.rsi14.toFixed(0)} 偏弱` });
+    if (P.use_chg5) c.push({ key: "chg5", label: `近 5 日漲幅 ≤+${P.chg5_max}%`,
+      ok: isNum(i.chg5_pct) && i.chg5_pct <= P.chg5_max,
       miss: isNum(i.chg5_pct) ? `近 5 日已漲 ${sg(i.chg5_pct)}，過於陡峭` : "近 5 日漲幅資料不足" });
     if (useChips) {
       const ch = s.chips;
       const trap = ch.trap && ch.trap.triggered;
-      c.push({ key: "chips", label: "籌碼分 ≥+15 且無假偏多",
-        ok: isNum(ch.total) && ch.total >= 15 && !trap,
+      c.push({ key: "chips", label: `籌碼分 ≥+${P.chip_min} 且無假偏多`,
+        ok: isNum(ch.total) && ch.total >= P.chip_min && !trap,
         miss: !isNum(ch.total) ? "籌碼資料不足" : trap ? "觸發假偏多警戒" : `籌碼僅 +${ch.total}/30` });
     }
     return c;
   }
+
+  /** 三段式停損停利線（只升不降）。回傳今天收盤後的新防守線與階段。 */
+  function stopPlan(s, pos, P) {
+    const i = s.ind, atr = i.atr14, close = i.close;
+    const ma5 = i.ma && i.ma.ma5;
+    const ml = i.month_line;
+    const base = isNum(pos.stop) ? pos.stop : isNum(atr) ? pos.avg_cost - P.stop_atr * atr : null;
+    const peak = Math.max(isNum(pos.peak) ? pos.peak : pos.avg_cost, close);
+    if (!isNum(atr)) return { cur: base, next: base, peak, stage: pos.stage || 1 };
+    const profit = close - pos.avg_cost;
+    let stage = pos.stage || 1;
+    if (profit >= P.tight_atr * atr || (ml && isNum(ml.dist_pct) && ml.dist_pct > P.tight_month)) stage = 3;
+    else if (profit >= P.be_atr * atr) stage = Math.max(stage, 2);
+    let cand = -Infinity;
+    if (stage >= 2) cand = pos.avg_cost;
+    if (stage >= 3) cand = Math.max(cand, peak - P.trail_atr * atr, P.trail_ma5 && isNum(ma5) ? ma5 : -Infinity);
+    const next = Math.max(isNum(base) ? base : -Infinity, cand);
+    return { cur: base, next: isFinite(next) ? next : base, peak, stage };
+  }
+  const STAGE_TXT = { 1: "第一段：進場價−2×ATR 硬停損", 2: "第二段：保本", 3: "第三段：急漲後收緊" };
 
   /** ATR 參考價位（顯示用）：cost 有填就用成本，否則用最新價試算。 */
   function stopLevels(s, h) {
@@ -88,7 +131,8 @@
    * @returns {action, confidence, reason, trigger, invalidate, warnings, checks, passed, total, exec}
    *          exec：{type:"buy"|"add"|"reduce"|"sell", shares} 或 null，給模擬記帳用
    */
-  function trade(s, pos, th) {
+  function trade(s, pos, th, p) {
+    const P = params(th, p);
     const i = s.ind;
     const holding = !!(pos && pos.shares > 0);
     if (!i || !isNum(i.close)) {
@@ -98,7 +142,7 @@
     }
     const d = digits(s);
     const close = i.close;
-    const checks = buyChecks(s, th);
+    const checks = buyChecks(s, th, P);
     const passed = checks.filter((c) => c.ok).length;
     const allBuy = passed === checks.length;
     const ma5 = i.ma && i.ma.ma5;
@@ -113,14 +157,16 @@
     if (trap) warnings.push("假偏多警戒：留意隔天開高倒貨風險");
     if (isNum(i.rsi14) && i.rsi14 > 75) warnings.push(`RSI ${i.rsi14.toFixed(0)} 過熱`);
 
-    let action, confidence, why, exec = null, trigger = null, invalidate = null;
+    let action, confidence, why, exec = null, trigger = null, invalidate = null, update = null;
+    const monthOk = checks[0] && checks[0].ok;
+    const trialOk = P.trial && !allBuy && monthOk && passed === checks.length - 1;
     const ma5Txt = isNum(ma5) ? r2(ma5, d) : null;
 
     const core = s.style === "存股";
     if (core) {
       // 存股：只加碼／減碼，不因五日線出場；加碼要和上次買價差 1×ATR 以上（漲或跌都算），沒有次數上限
-      const take = holding && isNum(atr) ? pos.avg_cost + 2 * atr : null;
-      const hot = isNum(i.rsi14) && i.rsi14 > 75;
+      const take = holding && isNum(atr) ? pos.avg_cost + P.take_atr * atr : null;
+      const hot = isNum(i.rsi14) && i.rsi14 > P.take_rsi;
       const half = holding && pos.shares > lotShares(s, "reduce") ? lotShares(s, "reduce") : 0;
       const spaced = !holding || (isNum(atr) && Math.abs(close - pos.last_buy_price) >= atr);
       if (holding && !pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
@@ -146,42 +192,58 @@
       trigger = holding && isNum(take) && action !== "減碼" ? `漲到 ${r2(take, d)} 或 RSI>75 減碼 ${lotShares(s, "reduce")} 股` : null;
     } else if (holding) {
       const entryDay = pos.entry_date === s.data_date;
-      const take = isNum(atr) ? pos.avg_cost + 2 * atr : null;
-      const hot = isNum(i.rsi14) && i.rsi14 > 75;
+      const take = isNum(atr) ? pos.avg_cost + P.take_atr * atr : null;
+      const hot = isNum(i.rsi14) && i.rsi14 > P.take_rsi;
       const half = pos.shares > lotShares(s, "reduce") ? lotShares(s, "reduce") : 0;
-      if (isNum(ma5) && close < ma5 && !entryDay) {
+      const plan = stopPlan(s, pos, P);
+      const stopTxt = isNum(plan.cur) ? r2(plan.cur, d) : "—";
+      if (isNum(plan.cur) && close < plan.cur && !entryDay) {
         action = "賣出"; confidence = "高";
-        why = `收盤 ${r2(close, d)} 跌破五日線 ${ma5Txt}，全部出場`;
+        why = `收盤 ${r2(close, d)} 跌破防守線 ${stopTxt}（${STAGE_TXT[pos.stage || 1]}），全部出場`;
         exec = { type: "sell", shares: pos.shares };
-      } else if (!pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
-        action = "減碼"; confidence = "中";
-        why = isNum(take) && close >= take
-          ? `已漲到成本 ${r2(pos.avg_cost, d)}＋2×ATR＝${r2(take, d)}，先減碼 ${half} 股落袋`
-          : `RSI ${i.rsi14.toFixed(0)} 過熱，先減碼 ${half} 股`;
-        exec = { type: "reduce", shares: half };
-      } else if (allBuy && pos.buys < MAX_BUYS && isNum(atr) && close >= pos.last_buy_price + atr) {
-        action = "加碼"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
-        why = `再次符合全部買進標準，且比上次買價 ${r2(pos.last_buy_price, d)} 高 1×ATR 以上（第 ${pos.buys + 1} 次買進）`;
-        exec = { type: "add", shares: lotShares(s, "add") };
       } else {
-        action = "續抱";
-        confidence = isNum(ma5) && close < ma5 * 1.01 ? "低" : "中";
-        why = entryDay && isNum(ma5) && close < ma5 ? "今天剛買進，明天起才看五日線" : `仍在五日線 ${ma5Txt ?? "—"} 之上`;
+        update = { stop: plan.next, peak: plan.peak, stage: plan.stage };
+        if (!pos.reduced && half >= 1 && ((isNum(take) && close >= take) || hot)) {
+          action = "減碼"; confidence = "中";
+          why = isNum(take) && close >= take
+            ? `已漲到成本 ${r2(pos.avg_cost, d)}＋${P.take_atr}×ATR＝${r2(take, d)}，先減碼 ${half} 股落袋`
+            : `RSI ${i.rsi14.toFixed(0)} 過熱，先減碼 ${half} 股`;
+          exec = { type: "reduce", shares: half };
+        } else if (pos.trial && allBuy && pos.buys < P.max_buys) {
+          action = "加碼"; confidence = "中";
+          why = `試單後轉為全部符合，補滿部位（第 ${pos.buys + 1} 次買進）`;
+          exec = { type: "add", shares: lotShares(s, "add") };
+        } else if (allBuy && pos.buys < P.max_buys && isNum(atr) && close >= pos.last_buy_price + P.add_atr * atr) {
+          action = "加碼"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
+          why = `再次符合全部買進標準，且比上次買價 ${r2(pos.last_buy_price, d)} 高 ${P.add_atr}×ATR 以上（第 ${pos.buys + 1} 次買進）`;
+          exec = { type: "add", shares: lotShares(s, "add") };
+        } else {
+          action = "續抱";
+          confidence = isNum(plan.next) && close < plan.next * 1.01 ? "低" : "中";
+          why = entryDay ? "今天剛進場，明天起看防守線" : `在防守線 ${r2(plan.next, d)} 之上`;
+        }
+        if (isNum(plan.next)) trigger = `收盤跌破 ${r2(plan.next, d)} 就全部賣出（${STAGE_TXT[plan.stage]}，只升不降）`;
       }
-      if (action !== "賣出" && ma5Txt) trigger = `收盤跌破五日線 ${ma5Txt} 就全部賣出`;
       const pnl = (close / pos.avg_cost - 1) * 100;
-      why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg(pnl)}）`;
+      why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg(pnl)}）${pos.trial ? "，目前是試單部位" : ""}`;
     } else if (allBuy) {
       action = "買進"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
       why = `符合全部買進標準，以收盤價買進 ${lotShares(s, "buy")} 股`;
       exec = { type: "buy", shares: lotShares(s, "buy") };
-      if (ma5Txt) trigger = `買進後收盤跌破五日線就賣出（目前五日線 ${ma5Txt}）`;
+      if (isNum(atr)) trigger = `買進後收盤跌破 ${r2(close - P.stop_atr * atr, d)}（進場價−${P.stop_atr}×ATR）就賣出`;
+    } else if (trialOk) {
+      const miss = checks.find((c) => !c.ok);
+      action = "試單"; confidence = "低";
+      why = `只差一項（${miss.miss}），先輕倉試單 ${lotShares(s, "add")} 股，之後全部符合再補滿`;
+      exec = { type: "buy", shares: lotShares(s, "add"), trial: true };
+      if (isNum(atr)) trigger = `試單後收盤跌破 ${r2(close - P.stop_atr * atr, d)}（進場價−${P.stop_atr}×ATR）就賣出`;
     } else {
       action = "觀望";
       confidence = below || bear ? "高" : passed >= checks.length - 1 ? "低" : "中";
       why = `未符合：${checks.filter((c) => !c.ok).map((c) => c.miss).join("、")}`;
       const need = checks.filter((c) => !c.ok);
-      if (below && ml) trigger = `收盤站上月線 ${r2(ml.ma20, d)}，且量比 ≥${th.volume_confirm} 才重新評估`;
+      if (below && ml) trigger = `收盤站上月線 ${r2(ml.ma20, d)}，且量比 ≥${P.vol_min} 才重新評估`;
+      else if (!monthOk && ml && ml.above) trigger = `距月線拉回 +${P.month_max}% 以內才考慮`;
       else if (need.length) trigger = `補足：${need.map((c) => c.label).join("、")}`;
       if (trap && trigger) trigger += "；當沖比降到 40% 以下";
     }
@@ -189,7 +251,7 @@
       warnings.push("籌碼分高但跌破月線，不能只靠籌碼轉買進");
     }
     return { action, confidence, holding, reason: `${facts(s, th).join("；")}。${why}。`, why,
-      trigger, invalidate, warnings, checks, passed, total: checks.length, exec };
+      trigger, invalidate, warnings, checks, passed, total: checks.length, exec, update, stop_atr: P.stop_atr };
   }
 
   function lotShares(s, kind) {
@@ -198,24 +260,27 @@
 
   /** 把 exec 套到持倉上，回傳 {pos, record}。sim.js 和測試共用。 */
   function applyExec(pos, a, s) {
-    if (!a.exec) return { pos, record: null };
+    const withUpd = (p) => (p && a.update ? { ...p, ...a.update } : p);
+    if (!a.exec) return { pos: withUpd(pos), record: null };
     const price = s.ind.close, date = s.data_date, e = a.exec;
+    const atr = s.ind.atr14;
     const base = { date, code: s.code, name: s.name, market: s.market, action: a.action, price, shares: e.shares, reason: a.why };
     if (e.type === "buy") {
       const p = { shares: e.shares, avg_cost: price, buys: 1, last_buy_price: price, reduced: false,
-        entry_date: date, invested: price * e.shares, realized: 0 };
+        entry_date: date, invested: price * e.shares, realized: 0, trial: !!e.trial,
+        stop: isNum(atr) ? price - (a.stop_atr || 2) * atr : null, peak: price, stage: 1 };
       return { pos: p, record: base };
     }
     if (e.type === "add") {
       const shares = pos.shares + e.shares;
       const p = { ...pos, shares, avg_cost: (pos.avg_cost * pos.shares + price * e.shares) / shares,
-        buys: pos.buys + 1, last_buy_price: price, reduced: false, invested: pos.invested + price * e.shares };
-      return { pos: p, record: base };
+        buys: pos.buys + 1, last_buy_price: price, reduced: false, trial: false, invested: pos.invested + price * e.shares };
+      return { pos: withUpd(p), record: base };
     }
     const pnl = (price - pos.avg_cost) * e.shares;
     if (e.type === "reduce") {
       const p = { ...pos, shares: pos.shares - e.shares, reduced: true, realized: pos.realized + pnl };
-      return { pos: p, record: { ...base, pnl } };
+      return { pos: withUpd(p), record: { ...base, pnl } };
     }
     // sell：整筆結束，算這一輪的總損益
     const total = pos.realized + pnl;
@@ -232,16 +297,17 @@
     const by = (acts) => valid.filter((x) => acts.includes(x.a.action));
     const name = (x) => `${x.s.name}（${x.s.code}）`;
     const holding = valid.filter((x) => x.a.holding && x.a.action !== "賣出");  // 今天賣出的已不算持有
-    const near = by(["觀望"]).filter((x) => x.a.total && x.a.passed === x.a.total - 1);
+    const near = by(["觀望", "試單"]).filter((x) => x.a.total && x.a.passed === x.a.total - 1);
     const lines = [];
     lines.push(`名單 ${valid.length} 檔中 ${above} 檔站上月線${above * 2 < valid.length ? "，多數在月線下，整體偏保守" : "，過半站上月線"}。`);
     lines.push(holding.length ? `操盤手持有 ${holding.length} 檔。` : "操盤手目前空手。");
-    const sells = by(["賣出"]), reds = by(["減碼"]), adds = by(["加碼"]), buys = by(["買進"]);
+    const sells = by(["賣出"]), reds = by(["減碼"]), adds = by(["加碼"]), buys = by(["買進"]), trials = by(["試單"]);
     if (sells.length) lines.push(`賣出：${sells.map(name).join("、")}。`);
     if (reds.length) lines.push(`減碼：${reds.map(name).join("、")}。`);
     if (adds.length) lines.push(`加碼：${adds.map(name).join("、")}。`);
     if (buys.length) lines.push(`買進：${buys.map(name).join("、")}。`);
-    else lines.push("今天沒有新的買進。");
+    if (trials.length) lines.push(`試單：${trials.map(name).join("、")}。`);
+    if (!buys.length && !trials.length) lines.push("今天沒有新的買進。");
     if (near.length) lines.push(`只差一項：${near.map((x) => `${name(x)}（${x.a.checks.find((c) => !c.ok).miss}）`).join("、")}。`);
     if (traps.length) lines.push(`${traps.length} 檔觸發假偏多警戒（${traps.map((x) => x.s.name).join("、")}），慎防隔天開高倒貨。`);
     if (hot.length) lines.push(`${hot.map((x) => x.s.name).join("、")} RSI 過熱。`);
@@ -266,8 +332,8 @@
     return t;
   }
 
-  const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, digits,
-    lotShares, LOTS, MAX_BUYS };
+  const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, stopPlan, digits,
+    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Rules = api;
 })(typeof window !== "undefined" ? window : globalThis);

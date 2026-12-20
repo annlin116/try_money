@@ -9,9 +9,10 @@
 const fs = require("fs");
 const path = require("path");
 const R = require("../docs/rules.js");
+const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 2;   // 2：台股 1 張／半張、美股 2 股／1 股
+const VERSION = 3;   // 2：台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
 function readJSON(p, fallback) {
@@ -58,8 +59,14 @@ function applyManual(state, manual, watch, snapshots) {
     }
     if (m.op !== "add") continue;
     let { date, price } = m;
+    const snaps = (snapshots[m.code] || []).filter((x) => !R.isWeekend(x.date)).sort((a, b) => a.date.localeCompare(b.date));
+    if (date && R.isWeekend(date)) {
+      // 週末沒有交易：改成那之前最近的交易日（快照裡有就用快照，沒有就往前推到週五）
+      const before = snaps.filter((x) => x.date <= date).pop();
+      if (before) date = before.date;
+      else { const d = new Date(date + "T00:00:00Z"); while (R.isWeekend(d.toISOString().slice(0, 10))) d.setUTCDate(d.getUTCDate() - 1); date = d.toISOString().slice(0, 10); }
+    }
     if (!date || !(price > 0)) {
-      const snaps = (snapshots[m.code] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
       const lastSnap = snaps[snaps.length - 1];
       if (!lastSnap) continue;                       // 還沒有收盤資料，下次再套用
       date = date || lastSnap.date;
@@ -85,7 +92,7 @@ function applyManual(state, manual, watch, snapshots) {
   }
 }
 
-function run({ watch, snapshots, state, now, manual }) {
+function run({ watch, snapshots, state, now, manual, history, capital }) {
   const th = watch.thresholds;
   if (state && state.version !== VERSION) state = null;   // 交易規則改過（例如股數），整本重新回測
   const initial = !state;
@@ -98,6 +105,11 @@ function run({ watch, snapshots, state, now, manual }) {
     const snaps = (snapshots[code] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
     for (const snap of snaps) {
       if (state.processed[code] && snap.date <= state.processed[code]) continue;
+      if (R.isWeekend(snap.date)) continue;                       // 週六日不交易
+      if (state.trades.some((t) => t.code === code && t.date === snap.date)) {   // 這天已經成交過（例如手動新增）
+        state.processed[code] = snap.date;
+        continue;
+      }
       const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
         data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips };
       const pos = state.positions[code] || null;
@@ -116,11 +128,29 @@ function run({ watch, snapshots, state, now, manual }) {
     }
   }
   state.updated_at = now;
+  state.capital = capital || DEFAULT_CAPITAL;
+  state.equity = equityFromHistory(state, history);
   state.stats = stats(state, watch);
   return state;
 }
 
-/** 已實現／未實現損益（分台股、美股）、勝率。 */
+const DEFAULT_CAPITAL = { TW: 3000000, US: 10000 };
+
+/** 用 history.json 的每日收盤重算資產曲線（從第一筆交易那天起）。沒有 history 就不算。 */
+function equityFromHistory(state, history) {
+  if (!history || !state.trades.length) return null;
+  const first = state.trades[0].date;
+  const closes = {}, dateSet = new Set();
+  const col = history.cols.indexOf("close"), dcol = history.cols.indexOf("date");
+  for (const [code, meta] of Object.entries(history.stocks)) {
+    closes[code] = {};
+    for (const r of meta.rows) if (r[dcol] >= first) { closes[code][r[dcol]] = r[col]; dateSet.add(r[dcol]); }
+  }
+  for (const t of state.trades) dateSet.add(t.date);
+  return BT.equityCurve(state.trades, closes, [...dateSet].sort(), state.capital);
+}
+
+/** 已實現／未實現損益（分台股、美股）、勝率、賺賠比、期望值、最大回撤。 */
 function stats(state, watch) {
   const closeOf = {};
   for (const s of watch.stocks) if (s.ind) closeOf[s.code] = s.ind.close;
@@ -144,6 +174,7 @@ function stats(state, watch) {
     avg_round_pct: rounds.length ? rounds.reduce((a, r) => a + r.pct, 0) / rounds.length : null,
     open_positions: Object.keys(state.positions).length,
     trades: state.trades.length,
+    health: BT.metrics(rounds, state.equity, state.capital || DEFAULT_CAPITAL),
   };
 }
 
@@ -154,7 +185,9 @@ if (require.main === module) {
   const before = readJSON(path.join(DATA, "sim.json"), null);
   const nTrades = before ? before.trades.length : 0;
   const cfg = readJSON(path.join(ROOT, "config", "watchlist.json"), {});
-  const state = run({ watch, snapshots: snap.snapshots, state: before, now: watch.generated_at, manual: cfg.trader_manual });
+  const history = readJSON(path.join(DATA, "history.json"), null);
+  const state = run({ watch, snapshots: snap.snapshots, state: before, now: watch.generated_at,
+    manual: cfg.trader_manual, history, capital: cfg.sim_capital });
   fs.writeFileSync(path.join(DATA, "sim.json"), JSON.stringify(state));
   const fresh = state.trades.slice(nTrades);
   console.log(`${before ? "" : "（首次執行：回測）"}新交易 ${fresh.length} 筆；持倉 ${state.stats.open_positions} 檔；已完成 ${state.stats.rounds} 輪`);

@@ -34,10 +34,27 @@ test("美股買進 2 股", () => {
   assert.equal(a.exec.shares, 2);
 });
 
-test("不符合 → 觀望，不下單", () => {
-  const a = R.trade(stock({ ind: { rsi14: 72 } }), null, TH);
+test("差兩項 → 觀望，不下單", () => {
+  const a = R.trade(stock({ ind: { rsi14: 72, chg5_pct: 12 } }), null, TH);
   assert.equal(a.action, "觀望");
   assert.equal(a.exec, null);
+});
+
+test("只差一項且距月線有過 → 試單半張；距月線沒過 → 觀望", () => {
+  const a = R.trade(stock({ ind: { rsi14: 72 } }), null, TH);
+  assert.equal(a.action, "試單");
+  assert.deepEqual(a.exec, { type: "buy", shares: 500, trial: true });
+  const far = R.trade(stock({ ind: { month_line: { ma20: 95, above: true, dist_pct: 10.5 } } }), null, TH);
+  assert.equal(far.action, "觀望");
+  assert.equal(R.trade(stock({ ind: { rsi14: 72 } }), null, TH, { trial: false }).action, "觀望");
+});
+
+test("試單之後全部符合 → 加碼補滿，不用等 1×ATR", () => {
+  const r = R.applyExec(null, R.trade(stock({ ind: { rsi14: 72 } }), null, TH), stock({ ind: { rsi14: 72 } }));
+  assert.equal(r.pos.trial, true);
+  const a = R.trade(stock({ data_date: "2026-12-11" }), r.pos, TH);
+  assert.equal(a.action, "加碼");
+  assert.equal(R.applyExec(r.pos, a, stock({ data_date: "2026-12-11" })).pos.trial, false);
 });
 
 test("跌破月線但籌碼高 → 觀望並提醒", () => {
@@ -46,15 +63,49 @@ test("跌破月線但籌碼高 → 觀望並提醒", () => {
   assert.ok(a.warnings.some((w) => w.includes("不能只靠籌碼")));
 });
 
-test("盤中量比不算數 → 觀望", () => {
-  assert.equal(R.trade(stock({ volume_partial: true }), null, TH).action, "觀望");
+test("盤中量比不算數 → 不會全額買進", () => {
+  assert.notEqual(R.trade(stock({ volume_partial: true }), null, TH).action, "買進");
 });
 
 // ---- 持倉中 ----
-test("收盤跌破五日線 → 賣出全部", () => {
-  const a = R.trade(stock({ ind: { close: 103.5 } }), POS, TH);
+test("收盤跌破防守線 → 賣出全部；只跌破五日線不賣", () => {
+  const a = R.trade(stock({ ind: { close: 103.5 } }), { ...POS, stop: 104 }, TH);
   assert.equal(a.action, "賣出");
   assert.deepEqual(a.exec, { type: "sell", shares: 1000 });
+  // 沒有記錄防守線 → 用成本−2×ATR＝101；收 103.5 在五日線 104 下面但不賣
+  assert.equal(R.trade(stock({ ind: { close: 103.5 } }), POS, TH).action, "續抱");
+});
+
+test("三段式：獲利 ≥2×ATR 拉到保本；≥4×ATR 收緊成 max(最高−1×ATR, 五日線)；只升不降", () => {
+  const p = { ...POS, avg_cost: 100, last_buy_price: 100, stop: 96, peak: 100, stage: 1, buys: 3 };
+  const s2 = stock({ ind: { close: 104.5, rsi14: 60, month_line: { ma20: 100, above: true, dist_pct: 4.5 } } });
+  const a2 = R.trade(s2, p, TH);
+  assert.equal(a2.update.stage, 2);
+  assert.equal(a2.update.stop, 100);
+  const s3 = stock({ ind: { close: 109, rsi14: 60, ma: { ma5: 106, ma10: 104, ma20: 100, state: "多頭排列" } } });
+  const a3 = R.trade(s3, { ...p, ...a2.update, reduced: true }, TH);
+  assert.equal(a3.update.stage, 3);
+  assert.equal(a3.update.stop, 107);              // max(109−2, 106)
+  // 隔天回落：線不往下降
+  const s4 = stock({ ind: { close: 107.5, rsi14: 60, ma: { ma5: 105, ma10: 104, ma20: 100, state: "多頭排列" } } });
+  const a4 = R.trade(s4, { ...p, ...a3.update, reduced: true }, TH);
+  assert.equal(a4.update.stop, 107);
+  assert.equal(a4.action, "續抱");
+  // 再隔天跌破 → 賣
+  assert.equal(R.trade(stock({ ind: { close: 106.5 } }), { ...p, ...a4.update, reduced: true }, TH).action, "賣出");
+});
+
+test("距月線 >+12% 也進入第三段", () => {
+  const p = { ...POS, avg_cost: 104, stop: 100, peak: 104, stage: 1, reduced: true };
+  const a = R.trade(stock({ ind: { close: 105, month_line: { ma20: 93, above: true, dist_pct: 12.9 } } }), p, TH);
+  assert.equal(a.update.stage, 3);
+});
+
+test("買進時記錄進場價−2×ATR 為防守線", () => {
+  const s = stock();
+  const r = R.applyExec(null, R.trade(s, null, TH), s);
+  assert.equal(r.pos.stop, 101);
+  assert.equal(r.pos.stage, 1);
 });
 
 test("買進當天跌破五日線不賣", () => {
@@ -88,7 +139,7 @@ test("最多買 3 次", () => {
 });
 
 test("賣出優先於加碼、減碼", () => {
-  const a = R.trade(stock({ ind: { close: 103, rsi14: 78 } }), POS, TH);
+  const a = R.trade(stock({ ind: { close: 103, rsi14: 78 } }), { ...POS, stop: 104 }, TH);
   assert.equal(a.action, "賣出");
 });
 
@@ -114,15 +165,15 @@ function snap(date, close, ma5, extra = {}) {
   return { date, ind: s.ind, chips: s.chips };
 }
 
-test("sim：首次執行回測，跌破五日線賣出，回到觀望；重跑不重複記帳", () => {
+test("sim：首次執行回測，跌破防守線賣出，回到觀望；重跑不重複記帳", () => {
   const watch = { thresholds: TH, generated_at: "2026-12-12T22:00+08:00",
     stocks: [{ code: "2330", name: "台積電", market: "TWSE", type: "台股個股", ind: { close: 101 } }] };
   const snapshots = { "2330": [
-    snap("2026-12-08", 103, 104, { rsi14: 45 }),   // 不符合 → 觀望
+    snap("2026-12-08", 103, 104, { rsi14: 45, chg5_pct: 12 }),   // 差兩項 → 觀望
     snap("2026-12-09", 105, 104),                  // 買進
     snap("2026-12-10", 105.5, 104.5),              // 續抱
-    snap("2026-12-11", 104, 104.6),                // 跌破五日線 → 賣出
-    snap("2026-12-12", 101, 103, { rsi14: 45 }),   // 空手 → 觀望
+    snap("2026-12-11", 100.5, 104.6),              // 跌破進場價−2×ATR＝101 → 賣出
+    snap("2026-12-14", 101, 103, { rsi14: 45, chg5_pct: 12 }),   // 週一，空手 → 觀望
   ] };
   const st = run({ watch, snapshots, state: null, now: watch.generated_at });
   assert.deepEqual(st.trades.map((t) => t.action), ["買進", "賣出"]);
@@ -153,7 +204,7 @@ test("overview 計數", () => {
 
 test("overview：今天賣出的不算持有", () => {
   const s = stock({ ind: { close: 103.5 } });
-  const o = R.overview([{ s, a: R.trade(s, POS, TH) }]);
+  const o = R.overview([{ s, a: R.trade(s, { ...POS, stop: 104 }, TH) }]);
   assert.match(o.text, /操盤手目前空手/);
   assert.match(o.text, /賣出：台積電（2330）/);
 });
@@ -242,6 +293,78 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 2);
+  assert.equal(st.version, 3);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
+});
+
+// ---- 回測與體檢數字 ----
+const BT = require("../docs/backtest.js");
+
+test("體檢數字：勝率、賺賠比、期望值", () => {
+  const rounds = [{ pnl: 100, pct: 10 }, { pnl: 50, pct: 6 }, { pnl: -40, pct: -4 }, { pnl: -20, pct: -2 }];
+  const m = BT.metrics(rounds, null, { TW: 1000, US: 100 });
+  assert.equal(m.win_rate, 50);
+  assert.equal(m.avg_win_pct, 8);
+  assert.equal(m.avg_loss_pct, 3);
+  assert.ok(Math.abs(m.payoff - 8 / 3) < 1e-9);
+  assert.ok(Math.abs(m.expectancy_pct - (0.5 * 8 - 0.5 * 3)) < 1e-9);
+});
+
+test("資產曲線與最大回撤：含未實現損益", () => {
+  const trades = [
+    { date: "d1", code: "A", market: "TWSE", action: "買進", price: 100, shares: 10 },
+    { date: "d4", code: "A", market: "TWSE", action: "賣出", price: 95, shares: 10, pnl: -50 },
+  ];
+  const closes = { A: { d1: 100, d2: 120, d3: 90, d4: 95 } };
+  const eq = BT.equityCurve(trades, closes, ["d1", "d2", "d3", "d4"], { TW: 1000, US: 0 });
+  assert.deepEqual(eq.TW.map((p) => p.value), [1000, 1200, 900, 950]);
+  assert.equal(BT.maxDrawdown(eq.TW).pct, 25);   // 1200 → 900
+});
+
+test("回測：日期區間、市場篩選、籌碼超出範圍會略過", () => {
+  const cols = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
+    "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip"];
+  const row = (d, c, chip) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, chip];
+  const history = { cols, stocks: {
+    "2330": { name: "台積電", market: "TWSE", type: "台股個股", rows: [row("2026-01-02", 105, 0), row("2026-01-05", 106, [18, 0]), row("2026-01-06", 90, [18, 0])] },
+    NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-01-02", 105, 0)] },
+  } };
+  const r = BT.backtest({ history, from: "2026-01-01", to: "2026-12-31", th: TH, params: {}, market: "TW",
+    includeCore: true, capital: { TW: 3000000, US: 10000 } });
+  assert.deepEqual(r.trades.map((t) => t.action), ["買進", "賣出"]);   // 第一天沒籌碼 → 略過籌碼條件仍全符合買進；90 跌破 101 賣出
+  assert.equal(r.chip.skipped, 1);
+  assert.equal(r.metrics.rounds, 1);
+  assert.ok(r.metrics.by_market.TW.return_pct < 0);
+  assert.equal(r.trades.filter((t) => t.code === "NVDA").length, 0);
+  const narrow = BT.backtest({ history, from: "2026-01-05", to: "2026-01-05", th: TH, params: {}, market: "all",
+    includeCore: true, capital: { TW: 3000000, US: 10000 } });
+  assert.equal(narrow.trades.length, 1);
+});
+
+// ---- 週末與一天一次 ----
+test("sim：週末的快照不交易", () => {
+  const snaps = { MU: [mkSnap("2026-12-18", 745, 730), mkSnap("2026-12-19", 700, 735), mkSnap("2026-12-21", 750, 735)] };
+  const st = SIM.run({ watch: MUW, snapshots: snaps, state: null, now: "t", manual: [{ ...ADD, date: "2026-12-18", price: 745 }] });
+  assert.equal(st.trades.filter((t) => t.date === "2026-12-19").length, 0);
+  assert.ok(st.positions.MU);                       // 週六 700 跌破也不賣，週一 750 續抱
+});
+
+test("sim：手動新增選到週日 → 改成週五；同一天規則不再成交第二次", () => {
+  const snaps = { MU: [mkSnap("2026-12-17", 745, 730), mkSnap("2026-12-18", 750, 735)] };
+  const st = SIM.run({ watch: MUW, snapshots: snaps, state: null, now: "t",
+    manual: [{ id: "s1", op: "add", code: "MU", date: "2026-12-20", price: 748, shares: 2 }] });
+  const mu = st.trades.filter((t) => t.code === "MU");
+  assert.equal(mu.length, 1);
+  assert.equal(mu[0].date, "2026-12-18");
+  assert.equal(new Set(st.trades.map((t) => t.code + t.date)).size, st.trades.length);
+});
+
+test("回測：週末列略過", () => {
+  const cols = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
+    "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip"];
+  const row = (d, c) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0];
+  const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-12-19", 105), row("2026-12-21", 105)] } } };
+  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true, capital: { TW: 1, US: 1 } });
+  assert.deepEqual(r.dates, ["2026-12-21"]);
+  assert.equal(r.trades[0].date, "2026-12-21");
 });

@@ -19,7 +19,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75   # 第一次要補一年行情＋三個月籌碼，比較久；之後每次幾分鐘
     steps:
       - uses: actions/checkout@v5
 

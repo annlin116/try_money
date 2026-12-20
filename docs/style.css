@@ -199,3 +199,18 @@ dialog h3 { margin-top: 0; }
 .del { white-space: nowrap; }
 .tbl td:last-child { width: 1%; }
 .tbl td.r, .tbl th.r { white-space: nowrap; }
+
+/* v9：試單、回測 */
+.act-試單 { background: color-mix(in srgb, var(--up) 12%, transparent); color: var(--up); border: 1px dashed color-mix(in srgb, var(--up) 60%, transparent); }
+.chk { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); }
+.chips-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.bt-group { margin-top: 10px; }
+.bt-group summary { cursor: pointer; }
+.bt-group .form-grid { margin-top: 8px; }
+.eq-box { margin-top: 12px; }
+.eq-chart { height: 220px; margin-top: 4px; border-radius: 10px; overflow: hidden; }
+.bt-tbl td { vertical-align: top; }
+.form-grid label.chk { flex-direction: row; align-items: center; gap: 8px; font-size: 13px; color: var(--text); }
+.form-grid label.chk input { width: auto; margin: 0; }
+.act { white-space: nowrap; }
+.bt-tbl td:first-child { white-space: nowrap; }
