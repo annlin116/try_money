@@ -124,16 +124,16 @@
       "id": "m-006208-init",
       "op": "add",
       "code": "006208",
-      "date": null,
-      "price": null,
+      "date": "2026-12-18",
+      "price": 202.55,
       "shares": 1000
     },
     {
       "id": "m-vt-init",
       "op": "add",
       "code": "VT",
-      "date": null,
-      "price": null,
+      "date": "2026-12-18",
+      "price": 148.24,
       "shares": 2
     }
   ],

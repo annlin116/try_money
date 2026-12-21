@@ -293,7 +293,7 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 6);
+  assert.equal(st.version, 7);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });
 
@@ -529,4 +529,17 @@ test("回測：已實現／未實現分開算", () => {
   assert.equal(r.split.US.realized, 0);
   assert.equal(r.split.US.unrealized, 6);   // 12/17 開盤 105 買 2 股，收 108
   assert.equal(r.positions.NVDA.shares, 2);
+});
+
+
+test("手動新增留空的日期價格：第一次決定後記住，改版重算也不會變成重算當天", () => {
+  const W2 = { thresholds: { ...TH, params: { exec_at: "close" } }, stocks: [{ code: "VT", name: "VT", type: "美股ETF", style: "存股", market: "US" }] };
+  const sn = (d, c) => ({ date: d, ind: { ...stock().ind, close: c, open: c }, chips: { applicable: false } });
+  const m = [{ id: "vt", op: "add", code: "VT", date: null, price: null, shares: 2 }];
+  let st = SIM.run({ watch: W2, snapshots: { VT: [sn("2026-12-17", 148), sn("2026-12-18", 150)] }, state: null, now: "t1", manual: m });
+  assert.equal(st.positions.VT.avg_cost, 150);
+  st.version = 1;   // 模擬改版 → 整本重算，這時最新收盤已經變了
+  st = SIM.run({ watch: W2, snapshots: { VT: [sn("2026-12-18", 150), sn("2026-12-21", 155)] }, state: st, now: "t2", manual: m });
+  assert.equal(st.trades.find((x) => x.manual_id === "vt").date, "2026-12-18");
+  assert.equal(st.trades.find((x) => x.manual_id === "vt").price, 150);
 });

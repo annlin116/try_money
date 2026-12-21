@@ -12,7 +12,7 @@ const R = require("../docs/rules.js");
 const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 6;   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
+const VERSION = 7;   // 7：手動紀錄固定日期價格；   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
 // 版本：2＝台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
@@ -60,6 +60,8 @@ function applyManual(state, manual, watch, snapshots) {
     }
     if (m.op !== "add") continue;
     let { date, price } = m;
+    const fixed = (state.manual_resolved || {})[m.id];
+    if (fixed) { date = date || fixed.date; if (!(price > 0)) price = fixed.price; }
     const snaps = (snapshots[m.code] || []).filter((x) => !R.isWeekend(x.date)).sort((a, b) => a.date.localeCompare(b.date));
     if (date && R.isWeekend(date)) {
       // 週末沒有交易：改成那之前最近的交易日（快照裡有就用快照，沒有就往前推到週五）
@@ -91,15 +93,18 @@ function applyManual(state, manual, watch, snapshots) {
     state.processed[m.code] = date;
     state.last[m.code] = { date, action: act, confidence: "中", reason: why + "。", trigger: null, warnings: [] };
     state.manual_applied.push(m.id);
+    if (!m.date || !(m.price > 0)) (state.manual_resolved = state.manual_resolved || {})[m.id] = { date, price };
   }
 }
 
 function run({ watch, snapshots, state, now, manual, history }) {
   const th = watch.thresholds;
+  const keep = state && state.manual_resolved;            // 手動紀錄當初決定的日期／價格，重算時沿用
   if (state && state.version !== VERSION) state = null;   // 交易規則改過（例如股數），整本重新回測
   const initial = !state;
   state = state || { version: VERSION, created_at: now, positions: {}, trades: [], rounds: [], last: {}, processed: {} };
   state.pending = state.pending || {};   // 收盤後掛的單，下一個交易日開盤成交
+  if (keep) state.manual_resolved = { ...keep, ...(state.manual_resolved || {}) };
   if (initial) state.backtest = { note: "第一次執行時用最近幾個收盤日回測", run_at: now, until: {} };
   applyManual(state, manual, watch, snapshots);
 
