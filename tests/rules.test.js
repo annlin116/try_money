@@ -166,7 +166,7 @@ function snap(date, close, ma5, extra = {}) {
 }
 
 test("sim：首次執行回測，跌破防守線賣出，回到觀望；重跑不重複記帳", () => {
-  const watch = { thresholds: TH, generated_at: "2026-12-12T22:00+08:00",
+  const watch = { thresholds: { ...TH, params: { exec_at: "close" } }, generated_at: "2026-12-12T22:00+08:00",
     stocks: [{ code: "2330", name: "台積電", market: "TWSE", type: "台股個股", ind: { close: 101 } }] };
   const snapshots = { "2330": [
     snap("2026-12-08", 103, 104, { rsi14: 45, chg5_pct: 12 }),   // 差兩項 → 觀望
@@ -239,7 +239,7 @@ test("存股：漲到均價＋2×ATR 減碼一半", () => {
 });
 
 const SIM = require("../pipeline/sim.js");
-const MUW = { thresholds: TH, stocks: [{ code: "MU", name: "美光", type: "美股個股", market: "US" }] };
+const MUW = { thresholds: { ...TH, params: { exec_at: "close" } }, stocks: [{ code: "MU", name: "美光", type: "美股個股", market: "US" }] };
 const mkSnap = (date, close, ma5) => ({ date, ind: { ...stock().ind, close, ma: { ...stock().ind.ma, ma5 } }, chips: { applicable: false } });
 const MUS = { MU: [mkSnap("2026-12-15", 700, 690), mkSnap("2026-12-16", 739.65, 720), mkSnap("2026-12-17", 745, 730), mkSnap("2026-12-18", 725, 735)] };
 const ADD = { id: "m1", op: "add", code: "MU", date: "2026-12-16", price: 739.65, units: 1 };
@@ -293,7 +293,7 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 5);
+  assert.equal(st.version, 6);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });
 
@@ -332,14 +332,14 @@ test("回測：日期區間、市場篩選、籌碼超出範圍會略過", () =>
     "2330": { name: "台積電", market: "TWSE", type: "台股個股", rows: [row("2026-01-02", 105, 0), row("2026-01-05", 106, [18, 0]), row("2026-01-06", 90, [18, 0])] },
     NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-01-02", 105, 0)] },
   } };
-  const r = BT.backtest({ history, from: "2026-01-01", to: "2026-12-31", th: TH, params: {}, market: "TW",
+  const r = BT.backtest({ history, from: "2026-01-01", to: "2026-12-31", th: TH, params: { exec_at: "close" }, market: "TW",
     includeCore: true });
   assert.deepEqual(r.trades.map((t) => t.action), ["買進", "賣出"]);   // 第一天沒籌碼 → 略過籌碼條件仍全符合買進；90 跌破 101 賣出
   assert.equal(r.chip.skipped, 1);
   assert.equal(r.metrics.rounds, 1);
   assert.ok(r.metrics.by_market.TW.return_pct < 0);
   assert.equal(r.trades.filter((t) => t.code === "NVDA").length, 0);
-  const narrow = BT.backtest({ history, from: "2026-01-05", to: "2026-01-05", th: TH, params: {}, market: "all",
+  const narrow = BT.backtest({ history, from: "2026-01-05", to: "2026-01-05", th: TH, params: { exec_at: "close" }, market: "all",
     includeCore: true });
   assert.equal(narrow.trades.length, 1);
 });
@@ -367,7 +367,7 @@ test("回測：週末列略過", () => {
     "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip"];
   const row = (d, c) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0];
   const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-12-19", 105), row("2026-12-21", 105)] } } };
-  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true });
+  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: { exec_at: "close" }, market: "all", includeCore: true });
   assert.deepEqual(r.dates, ["2026-12-21"]);
   assert.equal(r.trades[0].date, "2026-12-21");
 });
@@ -442,4 +442,91 @@ test("持股中檢查清單：賣出／減碼／加碼條件與是否達到", ()
   const core = R.holdChecks(stock({ style: "存股" }), POS, TH);
   assert.deepEqual(core.map((c) => c.key), ["reduce", "add"]);
   assert.equal(R.holdChecks(stock(), null, TH).length, 0);
+});
+
+
+// ---- 隔天開盤成交、硬停損、大盤濾網 ----
+test("隔天開盤成交：收盤判斷買進，下一個交易日用開盤價成交；進場價−2×ATR 從開盤價算", () => {
+  const s1 = stock({ data_date: "2026-12-10" });
+  const d1 = R.step(s1, null, null, TH);
+  assert.equal(d1.records.length, 0);
+  assert.equal(d1.pending.action, "買進");
+  const s2 = stock({ data_date: "2026-12-11", ind: { open: 106, close: 107 } });
+  const d2 = R.step(s2, d1.pos, d1.pending, TH);
+  assert.equal(d2.records[0].action, "買進");
+  assert.equal(d2.records[0].price, 106);
+  assert.equal(d2.records[0].date, "2026-12-11");
+  assert.equal(d2.records[0].decided, "2026-12-10");
+  assert.equal(d2.pos.stop, 102);                     // 106 − 2×2
+  assert.equal(d2.pos.entry_date, "2026-12-11");
+  // exec_at=close 時當天收盤成交
+  const c = R.step(s1, null, null, TH, { exec_at: "close" });
+  assert.equal(c.records[0].price, 105);
+});
+
+test("隔天開盤成交：賣出單用隔天開盤價、賣光全部股數", () => {
+  const p = { ...POS, stop: 104 };
+  const d1 = R.step(stock({ data_date: "2026-12-10", ind: { close: 103.5 } }), p, null, TH);
+  assert.equal(d1.pending.action, "賣出");
+  assert.ok(d1.pos);                                   // 今晚還抱著
+  const d2 = R.step(stock({ data_date: "2026-12-11", ind: { open: 102, close: 101 } }), d1.pos, d1.pending, TH);
+  assert.equal(d2.records[0].action, "賣出");
+  assert.equal(d2.records[0].price, 102);
+  assert.equal(d2.pos, null);
+});
+
+test("硬停損 −10%：ATR 停損比 10% 寬時，改守成本−10%", () => {
+  const p = { ...POS, avg_cost: 100, stop: 84, stage: 1 };   // 2×ATR 停損很寬
+  assert.notEqual(R.trade(stock({ ind: { close: 89 } }), p, TH).action, "賣出");
+  assert.equal(R.trade(stock({ ind: { close: 89 } }), p, TH, { max_loss_pct: 10 }).action, "賣出");
+  assert.notEqual(R.trade(stock({ ind: { close: 91 } }), p, TH, { max_loss_pct: 10 }).action, "賣出");
+});
+
+test("大盤濾網：大盤跌破月線時全部符合也不開新倉；持股照常、存股不受影響", () => {
+  const weak = stock({ market_weak: true });
+  assert.equal(R.trade(weak, null, TH).action, "買進");                       // 沒開濾網
+  const a = R.trade(weak, null, TH, { mkt_filter: true });
+  assert.equal(a.action, "觀望");
+  assert.match(a.why, /大盤/);
+  assert.notEqual(R.trade(stock({ market_weak: true, ind: { close: 110, rsi14: 60 } }), { ...POS, stop: 101 }, TH, { mkt_filter: true }).action, "觀望");
+  assert.equal(R.trade(stock({ style: "存股", market_weak: true }), null, TH, { mkt_filter: true }).action, "加碼");
+});
+
+test("回測：預設隔天開盤成交；最後一天的訊號列為未成交", () => {
+  const cols = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
+    "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red", "open"];
+  const row = (d, c, o) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0, 1, o];
+  const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-12-17", 105, 104), row("2026-12-18", 106, 105.5)] } } };
+  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true });
+  assert.equal(r.trades[0].date, "2026-12-18");
+  assert.equal(r.trades[0].price, 105.5);
+  const r2 = BT.backtest({ history, from: "2026-12-01", to: "2026-12-17", th: TH, params: {}, market: "all", includeCore: true });
+  assert.equal(r2.trades.length, 0);
+  assert.equal(r2.unfilled[0].action, "買進");
+});
+
+test("sim：掛單跨日成交、重跑不重複", () => {
+  const W2 = { thresholds: TH, stocks: [{ code: "MU", name: "美光", type: "美股個股", market: "US" }] };
+  const sn = (d, c, o) => ({ date: d, ind: { ...stock().ind, close: c, open: o }, chips: { applicable: false } });
+  let st = SIM.run({ watch: W2, snapshots: { MU: [sn("2026-12-17", 105, 104)] }, state: null, now: "t1", manual: [] });
+  assert.equal(st.trades.length, 0);
+  assert.equal(st.pending.MU.action, "買進");
+  assert.equal(st.last.MU.pending, "買進");
+  const snaps = { MU: [sn("2026-12-17", 105, 104), sn("2026-12-18", 106, 105.5)] };
+  st = SIM.run({ watch: W2, snapshots: snaps, state: st, now: "t2", manual: [] });
+  assert.equal(st.trades.length, 1);
+  assert.equal(st.trades[0].price, 105.5);
+  st = SIM.run({ watch: W2, snapshots: snaps, state: st, now: "t3", manual: [] });
+  assert.equal(st.trades.length, 1);
+});
+
+test("回測：已實現／未實現分開算", () => {
+  const cols = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
+    "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red", "open"];
+  const row = (d, c) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0, 1, c];
+  const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-12-16", 105), row("2026-12-17", 105), row("2026-12-18", 108)] } } };
+  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true });
+  assert.equal(r.split.US.realized, 0);
+  assert.equal(r.split.US.unrealized, 6);   // 12/17 開盤 105 買 2 股，收 108
+  assert.equal(r.positions.NVDA.shares, 2);
 });

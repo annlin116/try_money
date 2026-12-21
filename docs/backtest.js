@@ -17,6 +17,7 @@
       month_line: isNum(o.ma20) ? { ma20: o.ma20, above: !!o.above_month, dist_pct: o.month_dist } : null,
       volume_ratio: o.volume_ratio, rsi14: o.rsi14, atr14: o.atr14, chg5_pct: o.chg5_pct,
       red: o.red === undefined || o.red === null ? undefined : !!o.red,
+      open: isNum(o.open) ? o.open : undefined,
     };
     let chips;
     if (Array.isArray(o.chip)) chips = { applicable: true, total: o.chip[0], trap: { triggered: !!o.chip[1] } };
@@ -121,12 +122,21 @@
     const dateSet = new Set();
     let chipSkipped = 0, chipDays = 0;
     const want = o.codes ? new Set(o.codes) : null;
+    const th = o.th, unfilled = [];
+    const P = Rules.params(th, o.params);
+    // 大盤狀態：台股看富邦台50、美股看 VT 的收盤是否在月線下
+    const mktWeak = { TW: {}, US: {} };
+    for (const [m, idx] of [["TW", P.mkt_tw || "006208"], ["US", P.mkt_us || "VT"]]) {
+      const meta = H.stocks[idx];
+      if (meta) for (const row of meta.rows) { const x = decodeRow(H.cols, row, meta); mktWeak[m][x.date] = !!(x.ind.month_line && !x.ind.month_line.above); }
+    }
+    const weak = (m, d) => !!mktWeak[m][d];
     for (const [code, meta] of Object.entries(H.stocks)) {
       if (want && !want.has(code)) continue;
       if (o.market !== "all" && cur(meta.market) !== o.market) continue;
       if (!o.includeCore && meta.style === "存股") continue;
       closes[code] = {};
-      let pos = null;
+      let pos = null, pending = null;
       for (const row of meta.rows) {
         const snap = decodeRow(H.cols, row, meta);
         if (snap.date < o.from || snap.date > o.to || Rules.isWeekend(snap.date)) continue;
@@ -134,22 +144,31 @@
         dateSet.add(snap.date);
         if (meta.type === "台股個股") { chipDays++; if (snap.chipSkipped) chipSkipped++; }
         const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
-          data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips };
-        const a = Rules.trade(s, pos, o.th, o.params);
-        const r = Rules.applyExec(pos, a, s);
-        pos = r.pos;
-        if (r.record) {
-          trades.push(r.record);
-          if (r.record.round) rounds.push({ code, name: meta.name, market: meta.market, ...r.record.round });
+          data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips,
+          market_weak: weak(cur(meta.market), snap.date) };
+        const r = Rules.step(s, pos, pending, th, o.params);
+        pos = r.pos; pending = r.pending;
+        for (const rec of r.records) {
+          trades.push(rec);
+          if (rec.round) rounds.push({ code, name: meta.name, market: meta.market, ...rec.round });
         }
       }
-      if (pos) positions[code] = { ...pos, name: meta.name, market: meta.market, last_close: closes[code][[...Object.keys(closes[code])].pop()] };
+      if (pending) unfilled.push({ code, name: meta.name, ...pending });
+      if (pos) positions[code] = { ...pos, name: meta.name, market: meta.market, style: meta.style, last_close: closes[code][[...Object.keys(closes[code])].pop()] };
     }
     const openRounds = Object.entries(positions).map(([code, p]) => openRound(code, p, p.last_close));
     trades.sort((a, b) => a.date.localeCompare(b.date) || a.code.localeCompare(b.code));
     const dates = [...dateSet].sort();
     const equity = equityCurve(trades, closes, dates);
-    return { trades, rounds, positions, equity, dates, metrics: metrics(rounds, equity, openRounds),
+    // 已實現（賣出、減碼的損益，扣掉所有買進手續費）／未實現（結束時還抱著的，按最後收盤價）
+    const split = { TW: { realized: 0, unrealized: 0 }, US: { realized: 0, unrealized: 0 } };
+    for (const t of trades) {
+      const m = split[cur(t.market)];
+      if (t.action === "賣出" || t.action === "減碼") m.realized += t.pnl || 0;
+      else m.realized -= t.fee || 0;
+    }
+    for (const p of Object.values(positions)) split[cur(p.market)].unrealized += (p.last_close - p.avg_cost) * p.shares;
+    return { trades, rounds, positions, equity, dates, unfilled, split, metrics: metrics(rounds, equity, openRounds),
       chip: { skipped: chipSkipped, total: chipDays } };
   }
 

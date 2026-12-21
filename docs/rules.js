@@ -25,6 +25,9 @@
     use_ma: true, use_vol: true, use_rsi: true, use_chg5: true, use_chips: true,
     trial: true,         // 只差一項（且距月線那條有過）→ 試單
     hold_losers: false,  // true：虧損時不停損（不設第一段），只在保本以上才會出場
+    max_loss_pct: 0,     // 單筆硬上限停損 %（0＝不設）；例如 10：最多賠 10% 就出場
+    exec_at: "next_open", // 成交時點：next_open＝收盤判斷、隔天開盤成交（網站晚上才更新，實際也是隔天才下單）；close＝當天收盤
+    mkt_filter: false,   // 大盤跌破月線時不開新倉（台股看富邦台50、美股看 VT；存股不受影響）
     stop_atr: 2,         // 第一段：進場價 − N×ATR
     be_atr: 2,           // 第二段：帳面獲利 ≥ N×ATR → 停損拉到成本
     tight_atr: 4,        // 第三段：帳面獲利 ≥ N×ATR …
@@ -100,6 +103,10 @@
     const ml = i.month_line;
     let base = isNum(pos.stop) ? pos.stop : isNum(atr) ? pos.avg_cost - P.stop_atr * atr : null;
     if (P.hold_losers && (pos.stage || 1) < 2 && isNum(base) && base < pos.avg_cost) base = null;   // 不認賠：還沒到保本前沒有停損
+    if (P.max_loss_pct > 0 && !P.hold_losers) {               // 單筆硬上限：最多賠 N%（ATR 停損比這個寬時用這條）
+      const cap = pos.avg_cost * (1 - P.max_loss_pct / 100);
+      base = isNum(base) ? Math.max(base, cap) : cap;
+    }
     const peak = Math.max(isNum(pos.peak) ? pos.peak : pos.avg_cost, close);
     if (!isNum(atr)) return { cur: base, next: base, peak, stage: pos.stage || 1 };
     const profit = close - pos.avg_cost;
@@ -286,12 +293,16 @@
       }
       const pnl = (close / pos.avg_cost - 1) * 100;
       why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg(pnl)}）${pos.trial ? "，目前是試單部位" : ""}`;
+    } else if (allBuy && P.mkt_filter && s.market_weak) {
+      action = "觀望"; confidence = "中";
+      why = `買進標準全部符合，但大盤（${currency(s) === "US" ? "VT" : "富邦台50"}）跌破月線，暫不開新倉`;
+      trigger = "大盤站回月線、且仍全部符合才買進";
     } else if (allBuy) {
       action = "買進"; confidence = burst || (chipTotal !== null && chipTotal >= 20) ? "高" : "中";
       why = `符合全部買進標準，以收盤價買進 ${lotShares(s, "buy")} 股`;
       exec = { type: "buy", shares: lotShares(s, "buy") };
       if (isNum(atr)) trigger = `買進後收盤跌破 ${r2(close - P.stop_atr * atr, d)}（進場價−${P.stop_atr}×ATR）就賣出`;
-    } else if (trialOk) {
+    } else if (trialOk && !(P.mkt_filter && s.market_weak)) {
       const miss = checks.find((c) => !c.ok);
       action = "試單"; confidence = "低";
       why = `只差一項（${miss.miss}），先輕倉試單 ${lotShares(s, "add")} 股，之後全部符合再補滿`;
@@ -355,6 +366,39 @@
       pnl: total, pct: (total / pos.invested) * 100 } } };
   }
 
+  /**
+   * 一檔股票走一個交易日（操盤手 sim.js 和回測共用）：
+   * ① 有前一天收盤後掛的單 → 用今天開盤價成交（沒有開盤價就用收盤價）；
+   * ② 用今天收盤資料判斷動作；exec_at＝next_open 時掛單到下一個交易日，close 時當場成交。
+   * 防守線、最高收盤這類「線」的更新在收盤當下就生效。
+   */
+  function step(s, pos, pending, th, p) {
+    const P = params(th, p);
+    const records = [];
+    if (pending) {
+      const px = isNum(s.ind.open) ? s.ind.open : s.ind.close;
+      const sx = { ...s, ind: { ...s.ind, close: px, atr14: isNum(pending.atr) ? pending.atr : s.ind.atr14 } };
+      const e = pending.exec.type === "sell" && pos ? { ...pending.exec, shares: pos.shares } : pending.exec;
+      if (pos || e.type === "buy") {
+        const r = applyExec(pos, { ...pending, exec: e, update: null }, sx);
+        pos = r.pos;
+        if (r.record) { r.record.decided = pending.decided; r.record.exec_at = "open"; records.push(r.record); }
+      }
+      pending = null;
+    }
+    const a = trade(s, pos, th, p);
+    if (a.exec && P.exec_at !== "close") {
+      pos = applyExec(pos, { ...a, exec: null }, s).pos;
+      pending = { decided: s.data_date, action: a.action, why: a.why, exec: a.exec, costs: a.costs,
+        stop_atr: a.stop_atr, atr: s.ind.atr14 };
+    } else {
+      const r = applyExec(pos, a, s);
+      pos = r.pos;
+      if (r.record) records.push(r.record);
+    }
+    return { pos, pending, records, a };
+  }
+
   /** 整體看法：只做計數與排序，不臆測。items：[{s, a}] */
   function overview(items) {
     const valid = items.filter((x) => x.s.ind && isNum(x.s.ind.close));
@@ -401,7 +445,7 @@
   }
 
   const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, stopPlan, digits,
-    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend, tradeCost, holdChecks };
+    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend, tradeCost, holdChecks, step };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Rules = api;
 })(typeof window !== "undefined" ? window : globalThis);

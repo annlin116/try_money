@@ -261,11 +261,12 @@ def history_row(sub_bars: list[dict], chips) -> list:
             1 if ml.get("above") else 0, _r(ml.get("dist_pct")),
             _r(ind.volume_ratio(sub_bars)), _r(ind.rsi_wilder(closes), 1), _r(ind.atr_wilder(sub_bars), 3),
             _r(ind.change_over(sub_bars, 5)), chip,
-            None if sub_bars[-1].get("open") is None else (1 if sub_bars[-1]["close"] > sub_bars[-1]["open"] else 0)]
+            None if sub_bars[-1].get("open") is None else (1 if sub_bars[-1]["close"] > sub_bars[-1]["open"] else 0),
+            sub_bars[-1].get("open")]
 
 
 HIST_COLS = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
-             "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red"]
+             "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red", "open"]
 
 
 def add_history(results: list[dict], chip_dates: list[str] | None, rules: dict,

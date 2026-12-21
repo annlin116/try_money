@@ -12,7 +12,7 @@ const R = require("../docs/rules.js");
 const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 5;   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
+const VERSION = 6;   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
 // 版本：2＝台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
@@ -74,6 +74,7 @@ function applyManual(state, manual, watch, snapshots) {
       if (!(price > 0)) price = (snaps.find((x) => x.date === date) || lastSnap).ind.close;
     }
     dropOpenRound(m.code, date);
+    if (state.pending) delete state.pending[m.code];
     const s = { code: m.code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
       data_date: date, ind: { close: price } };
     const shares = m.shares > 0 ? Math.round(m.shares) : R.lotShares(s, "buy");
@@ -98,8 +99,17 @@ function run({ watch, snapshots, state, now, manual, history }) {
   if (state && state.version !== VERSION) state = null;   // 交易規則改過（例如股數），整本重新回測
   const initial = !state;
   state = state || { version: VERSION, created_at: now, positions: {}, trades: [], rounds: [], last: {}, processed: {} };
+  state.pending = state.pending || {};   // 收盤後掛的單，下一個交易日開盤成交
   if (initial) state.backtest = { note: "第一次執行時用最近幾個收盤日回測", run_at: now, until: {} };
   applyManual(state, manual, watch, snapshots);
+
+  // 大盤狀態（台股看富邦台50、美股看 VT）：用快照裡那天的收盤是否在月線下
+  const P = R.params(th);
+  const weakOf = {};
+  for (const [m, idx] of [["TW", P.mkt_tw || "006208"], ["US", P.mkt_us || "VT"]]) {
+    weakOf[m] = {};
+    for (const x of snapshots[idx] || []) weakOf[m][x.date] = !!(x.ind && x.ind.month_line && !x.ind.month_line.above);
+  }
 
   for (const meta of watch.stocks) {
     const code = meta.code;
@@ -112,18 +122,20 @@ function run({ watch, snapshots, state, now, manual, history }) {
         continue;
       }
       const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
-        data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips };
+        data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips,
+        market_weak: !!weakOf[meta.market === "US" ? "US" : "TW"][snap.date] };
       const pos = state.positions[code] || null;
-      const a = R.trade(s, pos, th);
-      const { pos: next, record } = R.applyExec(pos, a, s);
-      if (record) {
+      const { pos: next, pending, records, a } = R.step(s, pos, state.pending[code] || null, th);
+      for (const record of records) {
         record.backtest = initial;
         state.trades.push(record);
         if (record.round) state.rounds.push({ code, name: meta.name, market: meta.market, ...record.round, backtest: initial });
       }
       if (next) state.positions[code] = next; else delete state.positions[code];
+      if (pending) state.pending[code] = pending; else delete state.pending[code];
       state.last[code] = { date: snap.date, action: a.action, confidence: a.confidence, reason: a.reason,
-        trigger: a.trigger, warnings: a.warnings, passed: a.passed, total: a.total };
+        trigger: a.trigger, warnings: a.warnings, passed: a.passed, total: a.total,
+        pending: pending ? pending.action : null, filled: records.map((r) => r.action) };
       state.processed[code] = snap.date;
       if (initial) state.backtest.until[code] = snap.date;
     }
