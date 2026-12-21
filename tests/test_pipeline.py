@@ -173,3 +173,12 @@ def test_history_rows_and_chip_window(tmp_path, monkeypatch):
     assert row[col("red")] == (1 if bars[-1]["close"] > bars[-1]["open"] else 0)
     assert build.history_row(bars, None)[col("chip")] == 0
     assert build.history_row(bars, {"applicable": False})[col("chip")] == 0
+
+
+def test_backfill_check_uses_dates_not_bar_count():
+    """補過 40 個月（約 800 根）之後就只補最近 2 個月，不會每次重抓三年。"""
+    today = dt.date(2026, 12, 21)
+    bars = [{"date": "2023-08-01"}] + [{"date": "2026-12-18"}] * 801
+    assert build.has_backfill(bars, today)
+    assert not build.has_backfill([{"date": "2025-12-01"}] * 900, today)   # 根數夠但沒補到三年前
+    assert not build.has_backfill([], today)

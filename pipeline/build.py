@@ -62,8 +62,18 @@ def tw_session(now: dt.datetime) -> bool:
     return now.weekday() < 5 and dt.time(9, 0) <= t <= dt.time(13, 35)
 
 
-HIST_DAYS_PLUS_WARMUP = 750 + 60   # 三年＋算指標的暖身期
+BACKFILL_MONTHS = 40   # 第一次補幾個月（三年＋算指標的暖身期）
 HIST_KEEP = 750 + 90
+
+
+def has_backfill(bars: list[dict], today: dt.date) -> bool:
+    """快取已經往回補到約 38 個月前了嗎？用日期判斷（40 個月的交易日只有 800 根左右，用根數判斷會永遠覺得不夠）。"""
+    if not bars:
+        return False
+    y, m = today.year, today.month - (BACKFILL_MONTHS - 2)
+    while m <= 0:
+        y, m = y - 1, m + 12
+    return bars[0]["date"] <= f"{y:04d}-{m:02d}-28"
 
 
 def update_tw(stock: dict, today: dt.date) -> dict:
@@ -71,10 +81,12 @@ def update_tw(stock: dict, today: dt.date) -> dict:
     bars = cache["bars"]
     fresh = bars and (today - dt.date.fromisoformat(bars[-1]["date"])).days <= 45
     # 回測要近三年＋算指標的暖身期：第一次補 40 個月，之後每次只補最近 2 個月
-    months = tw.months_back(today, 2 if (len(bars) >= HIST_DAYS_PLUS_WARMUP and fresh) else 40)
+    done = cache.get("backfilled") or has_backfill(bars, today)   # 上市不滿三年的股票補一次就好
+    full = not (fresh and done)
+    months = tw.months_back(today, BACKFILL_MONTHS if full else 2)
     new, market = tw.fetch_history(stock["code"], cache.get("market") or stock.get("market"), months)
     bars = merge(bars, new)[-HIST_KEEP:]
-    save_cache(stock["code"], {"market": market, "bars": bars})
+    save_cache(stock["code"], {"market": market, "bars": bars, "backfilled": bool(done or (full and new))})
     return {"market": market, "bars": bars}
 
 
