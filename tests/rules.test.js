@@ -293,7 +293,7 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 3);
+  assert.equal(st.version, 5);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });
 
@@ -302,7 +302,7 @@ const BT = require("../docs/backtest.js");
 
 test("體檢數字：勝率、賺賠比、期望值", () => {
   const rounds = [{ pnl: 100, pct: 10 }, { pnl: 50, pct: 6 }, { pnl: -40, pct: -4 }, { pnl: -20, pct: -2 }];
-  const m = BT.metrics(rounds, null, { TW: 1000, US: 100 });
+  const m = BT.metrics(rounds, null);
   assert.equal(m.win_rate, 50);
   assert.equal(m.avg_win_pct, 8);
   assert.equal(m.avg_loss_pct, 3);
@@ -310,15 +310,18 @@ test("體檢數字：勝率、賺賠比、期望值", () => {
   assert.ok(Math.abs(m.expectancy_pct - (0.5 * 8 - 0.5 * 3)) < 1e-9);
 });
 
-test("資產曲線與最大回撤：含未實現損益", () => {
+test("累計損益曲線與最大回撤：含未實現損益，報酬率用最多同時投入的金額", () => {
   const trades = [
     { date: "d1", code: "A", market: "TWSE", action: "買進", price: 100, shares: 10 },
     { date: "d4", code: "A", market: "TWSE", action: "賣出", price: 95, shares: 10, pnl: -50 },
   ];
   const closes = { A: { d1: 100, d2: 120, d3: 90, d4: 95 } };
-  const eq = BT.equityCurve(trades, closes, ["d1", "d2", "d3", "d4"], { TW: 1000, US: 0 });
-  assert.deepEqual(eq.TW.map((p) => p.value), [1000, 1200, 900, 950]);
-  assert.equal(BT.maxDrawdown(eq.TW).pct, 25);   // 1200 → 900
+  const eq = BT.equityCurve(trades, closes, ["d1", "d2", "d3", "d4"]);
+  assert.deepEqual(eq.TW.map((p) => p.value), [0, 200, -100, -50]);
+  assert.equal(BT.maxDrawdown(eq.TW).amount, 300);   // +200 → −100
+  const m = BT.metrics([], eq);
+  assert.equal(m.by_market.TW.peak_invested, 1000);
+  assert.equal(m.by_market.TW.return_pct, -5);
 });
 
 test("回測：日期區間、市場篩選、籌碼超出範圍會略過", () => {
@@ -330,14 +333,14 @@ test("回測：日期區間、市場篩選、籌碼超出範圍會略過", () =>
     NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-01-02", 105, 0)] },
   } };
   const r = BT.backtest({ history, from: "2026-01-01", to: "2026-12-31", th: TH, params: {}, market: "TW",
-    includeCore: true, capital: { TW: 3000000, US: 10000 } });
+    includeCore: true });
   assert.deepEqual(r.trades.map((t) => t.action), ["買進", "賣出"]);   // 第一天沒籌碼 → 略過籌碼條件仍全符合買進；90 跌破 101 賣出
   assert.equal(r.chip.skipped, 1);
   assert.equal(r.metrics.rounds, 1);
   assert.ok(r.metrics.by_market.TW.return_pct < 0);
   assert.equal(r.trades.filter((t) => t.code === "NVDA").length, 0);
   const narrow = BT.backtest({ history, from: "2026-01-05", to: "2026-01-05", th: TH, params: {}, market: "all",
-    includeCore: true, capital: { TW: 3000000, US: 10000 } });
+    includeCore: true });
   assert.equal(narrow.trades.length, 1);
 });
 
@@ -364,7 +367,79 @@ test("回測：週末列略過", () => {
     "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip"];
   const row = (d, c) => [d, c, c - 1, c - 3, c - 5, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0];
   const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows: [row("2026-12-19", 105), row("2026-12-21", 105)] } } };
-  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true, capital: { TW: 1, US: 1 } });
+  const r = BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: {}, market: "all", includeCore: true });
   assert.deepEqual(r.dates, ["2026-12-21"]);
   assert.equal(r.trades[0].date, "2026-12-21");
+});
+
+// ---- 不認賠模式 ----
+test("不認賠：虧損時跌破進場價−2×ATR 也不賣；到保本以上才會出場", () => {
+  const p = { ...POS, stop: 101, stage: 1 };
+  assert.equal(R.trade(stock({ ind: { close: 95 } }), p, TH).action, "賣出");
+  assert.notEqual(R.trade(stock({ ind: { close: 95 } }), p, TH, { hold_losers: true }).action, "賣出");
+  // 設定也可以寫在 thresholds.params（config 的 trader_params）
+  assert.notEqual(R.trade(stock({ ind: { close: 95 } }), p, { ...TH, params: { hold_losers: true } }).action, "賣出");
+  // 到了第二段（保本）之後，跌破成本照樣出場
+  const p2 = { ...POS, avg_cost: 100, stop: 100, stage: 2, reduced: true };
+  assert.equal(R.trade(stock({ ind: { close: 99 } }), p2, TH, { hold_losers: true }).action, "賣出");
+});
+
+test("體檢數字：沒賣的持股按最後收盤算進勝率", () => {
+  const open = BT.openRound("X", { realized: 0, avg_cost: 100, shares: 10, invested: 1000, entry_date: "d" }, 60);
+  assert.equal(open.pct, -40);
+  const m = BT.metrics([{ pnl: 50, pct: 5 }], null, [open]);
+  assert.equal(m.rounds, 2);
+  assert.equal(m.open, 1);
+  assert.equal(m.win_rate, 50);
+});
+
+// ---- 爆量要收紅、手續費 ----
+test("爆大量收黑K → 量比那條不算；收紅才算；一般量能確認不管紅黑", () => {
+  const red = R.trade(stock({ ind: { red: true } }), null, TH);
+  assert.equal(red.action, "買進");
+  const black = R.trade(stock({ ind: { red: false, volume_ratio: 1.8 } }), null, TH);
+  assert.notEqual(black.action, "買進");
+  assert.match(black.checks.find((c) => c.key === "vol").miss, /收黑K/);
+  assert.equal(R.trade(stock({ ind: { red: false, volume_ratio: 1.8 } }), null, TH, { vol_red: false }).action, "買進");
+  assert.equal(R.trade(stock({ ind: { red: false, volume_ratio: 1.3 } }), null, TH).action, "買進");
+  assert.ok(R.signalTags(stock({ ind: { red: false, volume_ratio: 1.8 } }), TH).some((t) => /爆量收黑/.test(t.text)));
+});
+
+test("手續費：0.1425%×折數、每筆最低；賣出另收證交稅（個股 0.3%、ETF 0.1%）；可分開關", () => {
+  const c = { fees: true, fee_discount: 10, fee_min: 20, us_fee_pct: 0 };
+  const tw = stock(), etf = stock({ type: "台股ETF" });
+  assert.equal(R.tradeCost(tw, c, "buy", 105000), 149);
+  assert.equal(R.tradeCost(tw, c, "sell", 105000), 149 + 315);
+  assert.equal(R.tradeCost(etf, c, "sell", 105000), 149 + 105);
+  assert.equal(R.tradeCost(tw, { ...c, fee_discount: 2.8 }, "buy", 5000), 20);   // 最低 20
+  assert.equal(R.tradeCost(stock({ market: "US", type: "美股個股" }), c, "sell", 1000), 0);
+  assert.equal(R.tradeCost(tw, { ...c, fees: false, tax: false }, "sell", 105000), 0);
+  assert.equal(R.tradeCost(tw, { ...c, fees: false }, "sell", 105000), 315);            // 只算稅
+  assert.equal(R.tradeCost(tw, { ...c, tax: false }, "sell", 105000), 149);             // 只算手續費
+  // 國泰網路下單：2.8 折、最低 1 元
+  const cathay = { fees: true, tax: true, fee_discount: 2.8, fee_min: 1 };
+  assert.equal(R.tradeCost(tw, cathay, "buy", 105000), 41);
+  assert.equal(R.tradeCost(tw, cathay, "buy", 500), 1);
+});
+
+test("手續費進到每輪損益（預設國泰）：買 105、賣 105 → 小賠", () => {
+  const s = stock();
+  const b = R.applyExec(null, R.trade(s, null, TH), s);
+  assert.equal(b.record.fee, 41);
+  const sell = { action: "賣出", why: "x", exec: { type: "sell", shares: 1000 }, costs: R.trade(s, null, TH).costs };
+  const r = R.applyExec(b.pos, sell, stock({ data_date: "2026-12-11" }));
+  assert.equal(r.record.round.pnl, -(41 + 41 + 315));
+});
+
+test("持股中檢查清單：賣出／減碼／加碼條件與是否達到", () => {
+  const p = { ...POS, stop: 104, stage: 1 };
+  const hc = R.holdChecks(stock({ ind: { close: 103.5 } }), p, TH);
+  assert.deepEqual(hc.map((c) => c.key), ["sell", "stage", "reduce", "add"]);
+  assert.equal(hc.find((c) => c.key === "sell").hit, true);
+  const rich = R.holdChecks(stock({ ind: { close: 110, rsi14: 60 } }), { ...POS, stop: 101 }, TH);
+  assert.equal(rich.find((c) => c.key === "reduce").hit, true);    // 105＋2×2＝109
+  assert.equal(rich.find((c) => c.key === "sell").hit, false);
+  const core = R.holdChecks(stock({ style: "存股" }), POS, TH);
+  assert.deepEqual(core.map((c) => c.key), ["reduce", "add"]);
+  assert.equal(R.holdChecks(stock(), null, TH).length, 0);
 });

@@ -12,7 +12,8 @@ const R = require("../docs/rules.js");
 const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 3;   // 2：台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
+const VERSION = 5;   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
+// 版本：2＝台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
 function readJSON(p, fallback) {
@@ -92,7 +93,7 @@ function applyManual(state, manual, watch, snapshots) {
   }
 }
 
-function run({ watch, snapshots, state, now, manual, history, capital }) {
+function run({ watch, snapshots, state, now, manual, history }) {
   const th = watch.thresholds;
   if (state && state.version !== VERSION) state = null;   // 交易規則改過（例如股數），整本重新回測
   const initial = !state;
@@ -128,13 +129,11 @@ function run({ watch, snapshots, state, now, manual, history, capital }) {
     }
   }
   state.updated_at = now;
-  state.capital = capital || DEFAULT_CAPITAL;
+  delete state.capital;
   state.equity = equityFromHistory(state, history);
   state.stats = stats(state, watch);
   return state;
 }
-
-const DEFAULT_CAPITAL = { TW: 3000000, US: 10000 };
 
 /** 用 history.json 的每日收盤重算資產曲線（從第一筆交易那天起）。沒有 history 就不算。 */
 function equityFromHistory(state, history) {
@@ -147,7 +146,15 @@ function equityFromHistory(state, history) {
     for (const r of meta.rows) if (r[dcol] >= first) { closes[code][r[dcol]] = r[col]; dateSet.add(r[dcol]); }
   }
   for (const t of state.trades) dateSet.add(t.date);
-  return BT.equityCurve(state.trades, closes, [...dateSet].sort(), state.capital);
+  return BT.equityCurve(state.trades, closes, [...dateSet].sort());
+}
+
+function openRoundsOf(state, watch) {
+  return Object.entries(state.positions).map(([code, p]) => {
+    const w = watch.stocks.find((x) => x.code === code);
+    const close = w && w.ind && w.ind.close;
+    return BT.openRound(code, { ...p, name: w ? w.name : code, market: w ? w.market : "" }, typeof close === "number" ? close : p.avg_cost);
+  });
 }
 
 /** 已實現／未實現損益（分台股、美股）、勝率、賺賠比、期望值、最大回撤。 */
@@ -174,7 +181,7 @@ function stats(state, watch) {
     avg_round_pct: rounds.length ? rounds.reduce((a, r) => a + r.pct, 0) / rounds.length : null,
     open_positions: Object.keys(state.positions).length,
     trades: state.trades.length,
-    health: BT.metrics(rounds, state.equity, state.capital || DEFAULT_CAPITAL),
+    health: BT.metrics(rounds, state.equity, openRoundsOf(state, watch)),
   };
 }
 
@@ -187,7 +194,7 @@ if (require.main === module) {
   const cfg = readJSON(path.join(ROOT, "config", "watchlist.json"), {});
   const history = readJSON(path.join(DATA, "history.json"), null);
   const state = run({ watch, snapshots: snap.snapshots, state: before, now: watch.generated_at,
-    manual: cfg.trader_manual, history, capital: cfg.sim_capital });
+    manual: cfg.trader_manual, history });
   fs.writeFileSync(path.join(DATA, "sim.json"), JSON.stringify(state));
   const fresh = state.trades.slice(nTrades);
   console.log(`${before ? "" : "（首次執行：回測）"}新交易 ${fresh.length} 筆；持倉 ${state.stats.open_positions} 檔；已完成 ${state.stats.rounds} 輪`);

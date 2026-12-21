@@ -168,6 +168,8 @@ def test_history_rows_and_chip_window(tmp_path, monkeypatch):
     row = build.history_row(bars, {"applicable": True, "total": 12, "trap": {"triggered": True}})
     assert len(row) == len(build.HIST_COLS)
     assert row[0] == bars[-1]["date"] and row[1] == bars[-1]["close"]
-    assert row[-1] == [12, 1]
-    assert build.history_row(bars, None)[-1] == 0
-    assert build.history_row(bars, {"applicable": False})[-1] == 0
+    col = build.HIST_COLS.index
+    assert row[col("chip")] == [12, 1]
+    assert row[col("red")] == (1 if bars[-1]["close"] > bars[-1]["open"] else 0)
+    assert build.history_row(bars, None)[col("chip")] == 0
+    assert build.history_row(bars, {"applicable": False})[col("chip")] == 0

@@ -137,9 +137,15 @@
       "shares": 2
     }
   ],
-  "sim_capital": {
-    "TW": 3000000,
-    "US": 10000
+  "trader_params": {
+    "hold_losers": false,
+    "trial": false,
+    "vol_red": true,
+    "fees": true,
+    "tax": true,
+    "fee_discount": 2.8,
+    "fee_min": 1,
+    "chip_min": 10
   },
-  "_sim_capital說明": "模擬操盤和回測的起始資金（算報酬率和最大回撤用）：台股元、美股美元"
+  "_trader_params說明": "操盤手的規則開關（網站、操盤手、回測預設都吃這份）。hold_losers：true＝虧損時不停損；trial：true＝只差一項就先試單；vol_red：爆大量要收紅K才算；fees：計入券商手續費；tax：計入證交稅；fee_discount：手續費折數（國泰網路下單 2.8，10＝不打折）；fee_min：每筆最低手續費（國泰 1 元）；chip_min：籌碼分門檻（台股個股）"
 }

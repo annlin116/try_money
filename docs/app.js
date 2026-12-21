@@ -33,7 +33,8 @@ const dirCls = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "up" : "down");
 const arrow = (n) => (!isNum(n) || n === 0 ? "" : n > 0 ? "↗" : "↘");
 const digits = (s) => Rules.digits(s);
 const mktLabel = (s) => (s.market === "US" ? "美股" : s.market === "TPEx" ? "台股上櫃" : "台股上市");
-const th = () => ({ volume_confirm: DATA.thresholds.volume_confirm, volume_burst: parseFloat(store.get("burst", DATA.thresholds.volume_burst)) });
+const th = () => ({ volume_confirm: DATA.thresholds.volume_confirm, volume_burst: parseFloat(store.get("burst", DATA.thresholds.volume_burst)),
+  params: DATA.thresholds.params || {} });   // params：config 的 trader_params（試單、收紅K、手續費…）
 // 「持股」指操盤手的持倉（大家看到的都一樣）
 const simPos = (code) => (SIM && SIM.positions && SIM.positions[code]) || null;
 const holds = (code) => !!simPos(code);
@@ -251,6 +252,7 @@ function fillBody(code) {
   const u = s.volume_unit || "";
   el.innerHTML = `
     <div class="legend"><span>K 線</span><span class="lg ma5">5 日</span><span class="lg ma10">10 日</span><span class="lg ma20">20 日（月線）</span><span class="lg sr">支撐／壓力</span></div>
+    <div class="chart-range" data-code="${esc(code)}">${[["6m", "半年"], ["1y", "1 年"], ["3y", "3 年"]].map(([k, t]) => `<button class="ghost sm${(chartRange.get(code) || "6m") === k ? " on" : ""}" data-range="${k}">${t}</button>`).join("")}</div>
     <div class="chart" id="chart-${esc(code)}"></div>
     <div class="chart-note">${sr ? `支撐／壓力為近 ${sr.days} 個交易日的最低／最高價（支撐 ${fmt(sr.support, d)}・壓力 ${fmt(sr.resistance, d)}）；下方為成交量。` : ""}</div>
     <div class="grid2">
@@ -274,8 +276,14 @@ function checksBox(a) {
   if (!a.checks.length) return "";
   const code = a._code;
   const p = code ? simPos(code) : null;
-  const posLine = p ? `<p class="sm" style="margin:2px 0 6px">操盤手持有 ${fmt(p.shares, 0)} 股，均價 ${fmt(p.avg_cost, 2)}，${p.entry_date} 進場（第 ${p.buys} 次買進${p.reduced ? "，已減碼" : ""}）</p>` : "";
+  const posLine = p ? `<p class="sm" style="margin:2px 0 6px">操盤手持有 ${p.shares >= 1000 && !/^[A-Z]/.test(code) ? `${fmt(p.shares / 1000, p.shares % 1000 ? 1 : 0)} 張` : `${fmt(p.shares, 0)} 股`}，均價 ${fmt(p.avg_cost, 2)}，${p.entry_date} 進場（第 ${p.buys} 次買進${p.reduced ? "，已減碼" : ""}）</p>` : "";
+  const s = code ? DATA.stocks.find((x) => x.code === code) : null;
+  const hc = p && s ? Rules.holdChecks(s, p, th()) : [];
+  const holdList = hc.length ? `<p class="xs muted" style="margin:8px 0 2px">持股中要看的（● 已達到）</p>
+    <ul class="checks hold">${hc.map((c) => `<li class="${c.info ? "info" : c.hit ? "hit" : "wait"}">${c.info ? "↗" : c.hit ? "●" : "○"} <b>${c.act}</b>：${esc(c.label)}${c.note ? `<span class="xs">（${esc(c.note)}）</span>` : ""}</li>`).join("")}</ul>` : "";
   return `<div class="box"><h3>操盤手：<span class="act act-${a.action}">${a.action}</span> <span class="xs muted">信心${a.confidence}・買進標準 ${a.passed}/${a.total}</span>${a.preview ? `<span class="preview">${esc(a.preview)}</span>` : ""}</h3>${posLine}
+    ${holdList}
+    ${p ? `<p class="xs muted" style="margin:8px 0 2px">買進標準（加碼也要全部符合）</p>` : ""}
     <ul class="checks">${a.checks.map((c) => `<li class="${c.ok ? "ok" : "no"}">${c.ok ? "✓" : "✗"} ${esc(c.label)}${c.ok ? "" : `<span class="xs">（${esc(c.miss)}）</span>`}</li>`).join("")}</ul>
     ${a.trigger ? `<p class="xs muted" style="margin:6px 0 0">觸發：${esc(a.trigger)}</p>` : ""}
     ${a.invalidate ? `<p class="xs muted" style="margin:2px 0 0">${esc(a.invalidate)}</p>` : ""}</div>`;
@@ -292,12 +300,51 @@ function smaSeries(bars, n) {
   return out;
 }
 
-function drawChart(code) {
+const chartRange = new Map();   // code → "6m" | "1y" | "3y"
+const longBars = new Map();     // code → 近三年日K（第一次選 1 年／3 年時才載入）
+
+async function loadLongBars(code) {
+  if (longBars.has(code)) return longBars.get(code);
+  const r = await fetch(`data/bars/${encodeURIComponent(code)}.json?t=${DATA.generated_at}`);
+  if (!r.ok) throw new Error(r.status);
+  const bars = (await r.json()).bars;
+  longBars.set(code, bars);
+  return bars;
+}
+
+/** 依選的區間拿 K 棒：半年用 watch.json 裡的；1 年／3 年用長資料，最後補上盤中暫定 K 棒。 */
+async function barsFor(s, range) {
+  if (range === "6m") return s.bars;
+  const long = await loadLongBars(s.code);
+  const last = long.length ? long[long.length - 1].date : "";
+  const extra = s.bars.filter((b) => b.date > last);
+  return long.slice(range === "1y" ? -250 : -750).concat(extra);
+}
+
+function wireChartRange(code) {
+  const el = document.querySelector(`.chart-range[data-code="${CSS.escape(code)}"]`);
+  if (!el) return;
+  el.querySelectorAll("button").forEach((b) => (b.onclick = (e) => {
+    e.stopPropagation();
+    chartRange.set(code, b.dataset.range);
+    el.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    drawChart(code);
+  }));
+}
+
+async function drawChart(code) {
   const s = DATA && DATA.stocks.find((x) => x.code === code);
   const box = document.getElementById("chart-" + code);
   if (!box) return;
-  const old = charts.get(code); if (old) { old.remove(); charts.delete(code); }
+  wireChartRange(code);
+  const range = chartRange.get(code) || "6m";
   if (!s || !s.bars.length) { box.innerHTML = `<div class="empty">資料不足，無法畫 K 線</div>`; return; }
+  let bars;
+  try { bars = await barsFor(s, range); }   // 先載資料，舊圖留著，版面才不會跳
+  catch { bars = null; }
+  if (!document.getElementById("chart-" + code) || (chartRange.get(code) || "6m") !== range) return;   // 等資料時卡片被收起或又換了區間
+  const old = charts.get(code); if (old) { old.remove(); charts.delete(code); }
+  if (!bars) { box.innerHTML = `<div class="empty">長期 K 線還沒產生（下次 GitHub 跑完就有），先看半年。</div>`; return; }
   box.innerHTML = "";
   const css = getComputedStyle(document.documentElement);
   const v = (k) => css.getPropertyValue(k).trim();
@@ -317,21 +364,22 @@ function drawChart(code) {
     upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down,
     priceFormat: { type: "price", precision: prec, minMove: prec === 0 ? 1 : 0.01 },
   });
-  candles.setData(s.bars.map((b) => ({ time: b.date, open: b.open, high: b.high, low: b.low, close: b.close })));
+  candles.setData(bars.map((b) => ({ time: b.date, open: b.open, high: b.high, low: b.low, close: b.close })));
   const vol = chart.addHistogramSeries({ priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
   chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
   candles.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.24 } });
-  vol.setData(s.bars.map((b, i) => ({ time: b.date, value: b.volume, color: (i && b.close < s.bars[i - 1].close ? down : up) + "66" })));
+  vol.setData(bars.map((b, i) => ({ time: b.date, value: b.volume, color: (i && b.close < bars[i - 1].close ? down : up) + "66" })));
   for (const [n, color] of [[5, "#e0a100"], [10, "#3a8bd9"], [20, "#b04fd1"]]) {
     const ma = chart.addLineSeries({ color, lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-    ma.setData(smaSeries(s.bars, n));
+    ma.setData(smaSeries(bars, n));
   }
   const sr = s.ind && s.ind.sr;
   if (sr) {
     candles.createPriceLine({ price: sr.support, color: v("--muted"), lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "支撐" });
     candles.createPriceLine({ price: sr.resistance, color: v("--muted"), lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "壓力" });
   }
-  chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, s.bars.length - 75), to: s.bars.length + 2 });
+  if (range === "6m") chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, bars.length - 75), to: bars.length + 2 });
+  else chart.timeScale().fitContent();
 }
 
 function chipBox(s) {
@@ -377,7 +425,7 @@ function atrBox(s, h) {
       volNote = `波動在近 60 日低檔（百分位 ${r.toFixed(0)}）且量能放大：可能是突破前兆。`;
     else volNote = `ATR% 位於近 60 日百分位 ${r.toFixed(0)}。`;
   }
-  return `<div class="box"><h3>ATR 波動 <span class="xs muted">ATR(14) ${fmt(i.atr14, d === 0 ? 1 : 2)}・ATR% ${fmt(i.atr_pct, 2)}%・2×ATR ${fmt(lv.atr2, d === 0 ? 1 : 2)}（${fmt((lv.atr2 / i.close) * 100, 1)}%）</span></h3>
+  return `<div class="box"><h3>ATR 波動（參考） <span class="xs muted">ATR(14) ${fmt(i.atr14, d === 0 ? 1 : 2)}・ATR% ${fmt(i.atr_pct, 2)}%・2×ATR ${fmt(lv.atr2, d === 0 ? 1 : 2)}（${fmt((lv.atr2 / i.close) * 100, 1)}%）</span></h3><p class="xs muted" style="margin:0 0 6px">以最新價試算的波動參考；操盤手的出場看上面的「防守線」。</p>
     <dl class="kv">
       <dt>${lv.hasCost ? "停損價（成本−2×ATR）" : "參考停損（最新價−2×ATR）"}</dt><dd class="down">${fmt(lv.stop, d)}</dd>
       <dt>${lv.hasCost ? "停利參考（成本＋2×ATR）" : "參考停利（最新價＋2×ATR）"}</dt><dd class="up">${fmt(lv.take, d)}</dd>
@@ -390,6 +438,7 @@ function atrBox(s, h) {
 /* ---------- 評分標準 ---------- */
 function standardsText() {
   const t = th(), r = DATA.chip_rules || {};
+  const P = Rules.params(t);
   return [
     ["一、技術面", [
       "月線＝20 日均線；標示站上／跌破與距月線 %，剛站回、剛跌破特別標記。",
@@ -406,18 +455,27 @@ function standardsText() {
       `假偏多封頂：當沖比 >${r.daytrade_warn ?? 40}%（>${r.daytrade_strong ?? 50}% 強警戒）或疑似外資隔日沖時，籌碼總分最多 +${r.cap_score ?? 5}，並提醒隔天開高倒貨風險。`,
       "ETF 與美股籌碼面不適用，不扣分。抓不到的項目顯示資料不足、給 0 分。",
     ]],
-    ["三、操盤手規則（固定規則，非 AI 判斷）", [
-      "空手時：買進標準全部符合 →「買進」台股 1 張、美股 2 股；只差一項、而且「距月線 0～+8%」那條有過 →「試單」半張／1 股，之後全部符合再補滿；其他「觀望」。全部以當天收盤價成交。",
-      "買進標準：站上月線且距月線 0～+8%、均線多頭排列或剛轉強、量比達門檻、RSI 50–70、近 5 日漲幅 ≤+10%、籌碼分 ≥+15 且無假偏多（ETF／美股免看籌碼）。跌破月線的股票不會因為籌碼分高就變成買進。",
-      "出場用三段式防守線，只升不降：① 剛進場守「進場價−2×ATR」；② 帳面獲利 ≥2×ATR，防守線拉到成本（保本）；③ 帳面獲利 ≥4×ATR 或距月線 >+12%，改守「最高收盤−1×ATR」和「五日線」兩者較高。收盤跌破防守線就「賣出」全部（買進當天不判斷）。",
-      "持股中，沒跌破防守線時依序判斷：漲到均價＋2×ATR 或 RSI>75 →「減碼」半張／1 股，下次加碼前不再減碼；再次全部符合、且比上次買價高 1×ATR →「加碼」半張／1 股，最多買 3 次；其餘「續抱」。",
-      "賣出後回到空手，重新從「觀望」開始判斷。",
-      "存股（富邦台50、VT）：長期儲蓄用，不做短線，只有加碼和減碼。符合全部買進標準、且和上次買價差 1×ATR 以上就加碼半張／1 股（沒有次數上限）；漲到均價＋2×ATR 或 RSI>75 減碼半張／1 股；不設防守線，不會整筆賣掉。",
-      "只用收盤資料成交；盤中看到的動作是試算，收盤才算數。",
+    ["三、買進（空手時）", [
+      `買進標準：站上月線且距月線 0～+${P.month_max}%、均線多頭排列或剛轉強、量比 ≥${P.vol_min}${P.vol_red ? "（爆大量要收紅K，收黑可能是出貨）" : ""}、RSI ${P.rsi_lo}–${P.rsi_hi}、近 5 日漲幅 ≤+${P.chg5_max}%、籌碼分 ≥+${P.chip_min} 且無假偏多（ETF／美股免看籌碼）。`,
+      `全部符合 →「買進」台股 1 張、美股 2 股，以當天收盤價成交。${P.trial ? `只差一項、而且距月線那條有過 →「試單」半張／1 股，之後全部符合再補滿。` : "不做試單：沒全部符合就「觀望」。"}`,
+      "跌破月線的股票不會因為籌碼分高就變成買進。週六日不交易，一檔一天最多成交一次。",
     ]],
-    ["四、ATR 停損停利", [
-      "停損＝買進價−2×ATR(14)；停利參考＝買進價＋2×ATR(14)；移動停利線＝近 20 日最高收盤價−2×ATR。",
-      "沒填成本時以最新價試算，標示「參考」。ATR 是波動幅度，不是方向。",
+    ["四、賣出（防守線，只升不降）", [
+      P.hold_losers ? `虧損時不停損：還沒賺到 ${P.be_atr}×ATR 以前不設防守線。` : `① 剛進場：守「進場價−${P.stop_atr}×ATR」。`,
+      `② 帳面獲利 ≥${P.be_atr}×ATR：防守線拉到成本（保本）。`,
+      `③ 帳面獲利 ≥${P.tight_atr}×ATR 或距月線 >+${P.tight_month}%：改守「最高收盤−${P.trail_atr}×ATR」${P.trail_ma5 ? "和「五日線」兩者較高" : ""}。`,
+      "收盤跌破防守線 →「賣出」全部（買進當天不判斷）。賣出後回到空手，重新從「觀望」開始。",
+    ]],
+    ["五、加碼與減碼（持股中，沒跌破防守線時）", [
+      `減碼：漲到均價＋${P.take_atr}×ATR 或 RSI>${P.take_rsi} → 賣台股半張、美股 1 股；這一輪減過就不再減，直到下次加碼。部位不大於減碼量時不減。`,
+      `加碼：再次符合全部買進標準，且比上次買價高 ${P.add_atr}×ATR 以上 → 買台股半張、美股 1 股，一輪最多買 ${P.max_buys} 次（含第一次）。`,
+      "判斷順序：賣出 > 減碼 > 加碼 > 續抱。",
+      "存股（富邦台50、VT）：不設防守線、不會整筆賣掉；符合全部買進標準且和上次買價差 1×ATR 以上就加碼，減碼條件同上。",
+    ]],
+    ["六、交易成本", [
+      P.fees ? `手續費：成交金額 × 0.1425% × ${P.fee_discount} 折，元以下捨去，每筆最低 ${P.fee_min} 元（預設國泰網路下單）。` : "手續費：不計。",
+      P.tax ? "證交稅：賣出時收，個股 0.3%、ETF 0.1%。" : "證交稅：不計。",
+      "只用收盤資料成交；盤中看到的動作是試算，收盤才算數。卡片上的「ATR 參考價位」只是參考，操盤手以上面的防守線為準。",
     ]],
   ];
 }
@@ -494,7 +552,7 @@ function renderSim() {
       <div class="why">${esc(t.reason || "")}</div></div>`;
   }).join("");
   el.innerHTML = `<h2><span class="ico">◎</span>模擬操盤</h2>
-    <p class="sub xs muted">網站依「評分標準」的操盤手規則自動下單，全部以收盤價模擬成交，沒有手續費與稅。${btDates.length ? `一開始用最近 8 個交易日回測（到 ${esc(btDates.sort().pop())}），之後每天收盤自動記帳。` : ""}</p>
+    <p class="sub xs muted">網站依「評分標準」的操盤手規則自動下單，全部以收盤價模擬成交，扣掉手續費（國泰網路下單 2.8 折）與證交稅。${btDates.length ? `一開始用最近 8 個交易日回測（到 ${esc(btDates.sort().pop())}），之後每天收盤自動記帳。` : ""}</p>
     <div class="stat-grid">
       ${healthCards(st, statCard)}
     </div>
@@ -667,12 +725,13 @@ function healthCards(st, card) {
   const mk = (m, label) => {
     const x = bm[m];
     if (!x) return "";
-    return card(`${label}報酬率`, pctTxt(x.return_pct, 2),
-      `${money(x.pnl, m)}・最大回撤 ${isNum(x.mdd && x.mdd.pct) ? `${x.mdd.pct.toFixed(1)}%` : "—"}`, dirCls(x.return_pct));
+    if (!x.peak_invested && !x.pnl) return "";
+    return card(`${label}損益`, money(x.pnl, m),
+      `報酬率 ${pctTxt(x.return_pct, 1)}（以最多同時投入 ${m === "US" ? `$${Math.round(x.peak_invested).toLocaleString("en-US")}` : `${(x.peak_invested / 10000).toFixed(0)} 萬`} 計）・最大回撤 ${money(-x.mdd.amount, m)}`, dirCls(x.pnl));
   };
   const n = h.rounds || 0;
   return `${mk("TW", "台股")}${mk("US", "美股")}
-    ${card("勝率", isNum(h.win_rate) ? `${h.win_rate.toFixed(0)}%` : "—", `完成 ${n} 輪，賺 ${h.wins || 0} 輪`)}
+    ${card("勝率", isNum(h.win_rate) ? `${h.win_rate.toFixed(0)}%` : "—", `${n} 輪賺 ${h.wins || 0} 輪${h.open ? `（含 ${h.open} 檔還沒賣，按最後收盤算）` : ""}`)}
     ${card("賺賠比", isNum(h.payoff) ? h.payoff.toFixed(2) : "—", `平均賺 ${pctTxt(h.avg_win_pct)}／賠 ${isNum(h.avg_loss_pct) ? `−${h.avg_loss_pct.toFixed(1)}%` : "—"}`)}
     ${card("單筆期望值", pctTxt(h.expectancy_pct, 2), isNum(h.expectancy_pct) ? (h.expectancy_pct > 0 ? "大於 0：長期跑下去會賺" : "小於等於 0：長期跑下去不會賺") : "還沒有完成的交易", dirCls(h.expectancy_pct))}
     ${card("交易筆數", `${st.trades ?? 0}`, n < 20 ? "樣本不到 20 輪，數字僅供參考" : `持倉 ${st.open_positions ?? 0} 檔`)}`;
@@ -685,6 +744,7 @@ const BT_FIELDS = [
   ["進場", [
     ["month_max", "距月線上限 %", 0.5], ["vol_min", "量比門檻", 0.05], ["rsi_lo", "RSI 下限", 1], ["rsi_hi", "RSI 上限", 1],
     ["chg5_max", "近 5 日漲幅上限 %", 0.5], ["chip_min", "籌碼分門檻（台股）", 1],
+    ["vol_red", "爆大量要收紅K才算", "check"],
     ["use_ma", "要求均線多頭", "check"], ["use_vol", "要求量比", "check"], ["use_rsi", "要求 RSI 區間", "check"],
     ["use_chg5", "要求 5 日漲幅", "check"], ["use_chips", "要求籌碼（台股）", "check"], ["trial", "只差一項就試單", "check"],
   ]],
@@ -692,25 +752,30 @@ const BT_FIELDS = [
     ["add_atr", "加碼：比上次買價高 N×ATR", 0.25], ["max_buys", "最多買幾次", 1],
     ["take_atr", "減碼：漲到成本＋N×ATR", 0.25], ["take_rsi", "減碼：RSI 超過", 1],
   ]],
+  ["成本（預設國泰網路下單）", [
+    ["fees", "計入券商手續費", "check"], ["tax", "計入證交稅（賣出時）", "check"],
+    ["fee_discount", "台股手續費折數（國泰 2.8，10＝不打折）", 0.1],
+    ["fee_min", "台股手續費每筆最低（元）", 1], ["us_fee_pct", "美股手續費 %", 0.05],
+  ]],
   ["出場（三段式防守線）", [
+    ["hold_losers", "虧損時不停損（還沒到保本前不賣）", "check"],
     ["stop_atr", "① 進場價 − N×ATR", 0.25], ["be_atr", "② 獲利 ≥ N×ATR 拉到保本", 0.25],
     ["tight_atr", "③ 獲利 ≥ N×ATR 收緊", 0.25], ["tight_month", "③ 或距月線 > N%", 0.5],
     ["trail_atr", "③ 最高收盤 − N×ATR", 0.25], ["trail_ma5", "③ 和五日線取較高", "check"],
   ]],
 ];
-const btDefaults = () => ({ ...Rules.params(th()), market: "all", includeCore: true,
-  capTW: (SIM && SIM.capital && SIM.capital.TW) || 3000000, capUS: (SIM && SIM.capital && SIM.capital.US) || 10000 });
+const btDefaults = () => ({ ...Rules.params(th()), market: "all", includeCore: true });
 
 async function renderBacktest() {
   const el = $("#bt");
   if (!HIST) {
-    el.innerHTML = `<h2><span class="ico">◎</span>回測</h2><p class="muted sm">載入近一年資料中…</p>`;
+    el.innerHTML = `<h2><span class="ico">◎</span>回測</h2><p class="muted sm">載入近三年資料中…</p>`;
     try {
       const r = await fetch("data/history.json?t=" + Date.now(), { cache: "no-store" });
       if (!r.ok) throw new Error(r.status);
       HIST = await r.json();
     } catch {
-      el.innerHTML = `<h2><span class="ico">◎</span>回測</h2><div class="empty">還沒有回測資料。下一次 GitHub 跑完（第一次要補一年行情，約 45 分鐘）就會出現。</div>`;
+      el.innerHTML = `<h2><span class="ico">◎</span>回測</h2><div class="empty">還沒有回測資料。下一次 GitHub 跑完（第一次要補三年行情，約 40 分鐘）就會出現。</div>`;
       return;
     }
   }
@@ -726,18 +791,16 @@ async function renderBacktest() {
     ? `<label class="chk"><input type="checkbox" data-k="${k}" ${P[k] ? "checked" : ""}> ${label}</label>`
     : `<label>${label}<input type="number" data-k="${k}" step="${step}" value="${P[k]}"></label>`;
   el.innerHTML = `<h2><span class="ico">◎</span>回測</h2>
-    <p class="sub xs muted">用和操盤手一樣的規則，把近一年每天重播一次。改下面的標準再按「開始回測」，不會影響網站上的操盤手。以收盤價成交、不計手續費與稅。</p>
+    <p class="sub xs muted">用和操盤手一樣的規則，把近三年每天重播一次。改下面的標準再按「開始回測」，不會影響網站上的操盤手。以收盤價成交；手續費與證交稅可以在「成本」裡設定。</p>
     <div class="box">
       <div class="form-grid">
         <label>開始<input type="date" id="bt-from" min="${first}" max="${last}" value="${from}"></label>
         <label>結束<input type="date" id="bt-to" min="${first}" max="${last}" value="${to}"></label>
       </div>
-      <div class="chips-row">${[["1 個月", 1], ["3 個月", 3], ["6 個月", 6], ["1 年", 12]].map(([t, m]) => `<button class="ghost sm" data-months="${m}">近 ${t}</button>`).join("")}</div>
+      <div class="chips-row">${[["1 個月", 1], ["3 個月", 3], ["6 個月", 6], ["1 年", 12], ["3 年", 36]].map(([t, m]) => `<button class="ghost sm" data-months="${m}">近 ${t}</button>`).join("")}</div>
       <div class="form-grid">
         <label>市場<select id="bt-market"><option value="all">台股＋美股</option><option value="TW">只測台股</option><option value="US">只測美股</option></select></label>
         <label class="chk" style="align-self:end"><input type="checkbox" id="bt-core" ${P.includeCore ? "checked" : ""}> 包含存股 ETF</label>
-        <label>台股起始資金<input type="number" id="bt-capTW" step="100000" value="${P.capTW}"></label>
-        <label>美股起始資金<input type="number" id="bt-capUS" step="1000" value="${P.capUS}"></label>
       </div>
     </div>
     ${BT_FIELDS.map(([title, fs]) => `<details class="box bt-group" ${title === "進場" ? "open" : ""}><summary><b>${title}</b></summary><div class="form-grid">${fs.map(field).join("")}</div></details>`).join("")}
@@ -756,7 +819,6 @@ async function renderBacktest() {
 
 function readBtParams() {
   const P = { market: $("#bt-market").value, includeCore: $("#bt-core").checked,
-    capTW: +$("#bt-capTW").value || 3000000, capUS: +$("#bt-capUS").value || 10000,
     from: $("#bt-from").value, to: $("#bt-to").value };
   document.querySelectorAll("#bt [data-k]").forEach((i) => (P[i.dataset.k] = i.type === "checkbox" ? i.checked : +i.value));
   return P;
@@ -771,7 +833,7 @@ function runBacktest(first, last) {
   for (const [, fs] of BT_FIELDS) for (const [k] of fs) params[k] = P[k];
   const t0 = performance.now();
   const res = Backtest.backtest({ history: HIST, from: P.from, to: P.to, params, th: th(),
-    market: P.market, includeCore: P.includeCore, capital: { TW: P.capTW, US: P.capUS } });
+    market: P.market, includeCore: P.includeCore });
   const ms = performance.now() - t0;
   const statCard = (k, v, sub, cls = "") => `<div class="stat"><div class="k">${k}</div><div class="v ${cls}">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
   const st = { health: res.metrics, trades: res.trades.length, open_positions: Object.keys(res.positions).length };
@@ -788,7 +850,7 @@ function runBacktest(first, last) {
   out.innerHTML = `<h3 style="margin:18px 0 6px">結果 <span class="xs muted">${esc(P.from)} ～ ${esc(P.to)}・${res.dates.length} 個交易日・${ms.toFixed(0)} 毫秒</span></h3>
     <div class="stat-grid">${healthCards(st, statCard)}</div>
     ${res.chip.total && res.chip.skipped ? `<p class="xs muted">台股有 ${Math.round((res.chip.skipped / res.chip.total) * 100)}% 的日子超出籌碼回溯範圍，那些日子沒看籌碼條件。</p>` : ""}
-    <div class="eq-box"><div class="xs muted">資產曲線（報酬率 %）</div><div id="bt-chart" class="eq-chart"></div></div>
+    <div class="eq-box"><div class="xs muted">累計損益（含未實現；${P.market === "all" ? "右軸台股元、左軸美股美元" : P.market === "US" ? "美元" : "台幣"}）</div><div id="bt-chart" class="eq-chart"></div></div>
     ${open.length ? `<p class="sm" style="margin:10px 0 0">結束時還持有：${open.map(([c, p]) => `${esc(p.name)}（均價 ${fmt(p.avg_cost, p.market === "US" ? 2 : 2)}，${pctTxt((p.last_close / p.avg_cost - 1) * 100)}）`).join("、")}，已算進報酬率但不算進勝率。</p>` : ""}
     <h3 style="margin:16px 0 0">交易明細（${res.trades.length}）</h3>
     ${rows ? `<table class="tbl bt-tbl"><thead><tr><th>日期</th><th>股票</th><th>動作</th><th class="r">數量</th><th class="r">損益</th></tr></thead><tbody>${rows}</tbody></table>`
@@ -809,15 +871,17 @@ function drawEquity(res, P) {
     layout: { background: { color: v("--card2") }, textColor: v("--muted"), fontSize: 11 },
     grid: { vertLines: { color: v("--line") }, horzLines: { color: v("--line") } },
     rightPriceScale: { borderColor: v("--line") }, timeScale: { borderColor: v("--line") },
-    localization: { locale: "zh-TW", priceFormatter: (x) => `${x.toFixed(1)}%` },
+    localization: { locale: "zh-TW" },
+    leftPriceScale: { visible: P.market === "all", borderColor: v("--line") },
     handleScroll: { vertTouchDrag: false },
   });
   const lines = [["TW", "#5b8cff", "台股"], ["US", "#3fd0c9", "美股"]];
   for (const [m, color, title] of lines) {
     if ((P.market === "TW" && m === "US") || (P.market === "US" && m === "TW")) continue;
-    const cap = m === "US" ? P.capUS : P.capTW;
-    const ser = eqChart.addLineSeries({ color, lineWidth: 2, title, priceLineVisible: false });
-    ser.setData(res.equity[m].map((p) => ({ time: p.date, value: (p.value / cap - 1) * 100 })));
+    const ser = eqChart.addLineSeries({ color, lineWidth: 2, title, priceLineVisible: false,
+      priceScaleId: m === "US" && P.market === "all" ? "left" : "right",
+      priceFormat: { type: "custom", formatter: (x) => (m === "US" ? `$${Math.round(x).toLocaleString("en-US")}` : `${(x / 10000).toFixed(1)}萬`) } });
+    ser.setData(res.equity[m].map((p) => ({ time: p.date, value: p.value })));
   }
   eqChart.timeScale().fitContent();
 }

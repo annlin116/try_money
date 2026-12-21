@@ -25,7 +25,8 @@ CONFIG = ROOT / "config" / "watchlist.json"
 CACHE = ROOT / "cache"
 OUT = ROOT / "docs" / "data" / "watch.json"
 SNAP = ROOT / "docs" / "data" / "snapshots.json"   # 給操盤手模擬用（pipeline/sim.js）
-HIST = ROOT / "docs" / "data" / "history.json"     # 近一年每日指標＋籌碼分，給回測分頁與資產曲線用
+HIST = ROOT / "docs" / "data" / "history.json"     # 近三年每日指標＋籌碼分，給回測分頁與資產曲線用
+BARS_DIR = ROOT / "docs" / "data" / "bars"         # 每檔近三年日K，個股 K 線選「1 年／3 年」時才載入
 TPE = ZoneInfo("Asia/Taipei")
 NY = ZoneInfo("America/New_York")
 TYPE_ORDER = ["台股ETF", "台股個股", "美股ETF", "美股個股"]
@@ -61,16 +62,16 @@ def tw_session(now: dt.datetime) -> bool:
     return now.weekday() < 5 and dt.time(9, 0) <= t <= dt.time(13, 35)
 
 
-HIST_DAYS_PLUS_WARMUP = 250 + 60
-HIST_KEEP = 250 + 90
+HIST_DAYS_PLUS_WARMUP = 750 + 60   # 三年＋算指標的暖身期
+HIST_KEEP = 750 + 90
 
 
 def update_tw(stock: dict, today: dt.date) -> dict:
     cache = load_cache(stock["code"])
     bars = cache["bars"]
     fresh = bars and (today - dt.date.fromisoformat(bars[-1]["date"])).days <= 45
-    # 回測要近一年＋算指標的暖身期：第一次補 16 個月，之後每次只補最近 2 個月
-    months = tw.months_back(today, 2 if (len(bars) >= HIST_DAYS_PLUS_WARMUP and fresh) else 16)
+    # 回測要近三年＋算指標的暖身期：第一次補 40 個月，之後每次只補最近 2 個月
+    months = tw.months_back(today, 2 if (len(bars) >= HIST_DAYS_PLUS_WARMUP and fresh) else 40)
     new, market = tw.fetch_history(stock["code"], cache.get("market") or stock.get("market"), months)
     bars = merge(bars, new)[-HIST_KEEP:]
     save_cache(stock["code"], {"market": market, "bars": bars})
@@ -93,7 +94,7 @@ def build(now: dt.datetime) -> dict:
         rec.update(market=s["market"], error=None, data_kind=None, data_time=None, bars=[])
         try:
             if s["market"] == "US":
-                rec["bars"] = us.fetch_history(s["code"], "2y")
+                rec["bars"] = us.fetch_history(s["code"], "5y")
                 rec["source"] = "Yahoo Finance（yfinance，非官方）"
             else:
                 got = update_tw(s, today)
@@ -144,10 +145,15 @@ def build(now: dt.datetime) -> dict:
             rec["ind"] = ind.compute_all(bars, vc, vb, srd)
         else:
             rec["data_date"], rec["ind"] = None, None
-        rec["bars"] = bars[-KEEP_BARS:]
+        rec["_all_bars"] = bars            # 回測用完整歷史（美股 2 年）；輸出前拿掉
+        rec["bars"] = bars[-KEEP_BARS:]    # 網頁 K 線圖只放最近 130 根
 
     chip_dates = add_chips(results, cfg.get("chip_rules", {}), status)
     history = add_history(results, chip_dates, cfg.get("chip_rules", {}), vc, vb, srd)
+    for r in results:
+        if r.get("bars"):
+            r["_chart_bars"] = [{k: b[k] for k in ("date", "open", "high", "low", "close", "volume") if k in b}
+                                for b in _closed_bars(r)[-HIST_DAYS:]]
 
     ok = [r for r in results if not r["error"]]
     status.insert(0, {"source": "日 K 行情", "ok": len(ok) == len(results),
@@ -156,7 +162,8 @@ def build(now: dt.datetime) -> dict:
                                  if len(ok) < len(results) else "")})
     return {
         "generated_at": now.isoformat(timespec="minutes"),
-        "thresholds": {"volume_confirm": vc, "volume_burst": vb, "sr_days": srd},
+        "thresholds": {"volume_confirm": vc, "volume_burst": vb, "sr_days": srd,
+                       "params": cfg.get("trader_params", {})},
         "chip_rules": {k: v for k, v in {**chipscore.DEFAULTS, **cfg.get("chip_rules", {})}.items()
                        if not k.startswith("_")},
         "status": status,
@@ -169,7 +176,7 @@ SCORE_DAYS = 8      # 每次評分用的籌碼天數（融資 5 日＋前一日�
 CHIP_SCORED = 60    # 回測分頁：最近幾個交易日有籌碼分（約 3 個月）
 CHIP_DAYS = CHIP_SCORED + SCORE_DAYS   # 要抓的籌碼天數（每天往前看 8 天）
 SIM_DAYS = 8        # 操盤手回測／每日快照的天數
-HIST_DAYS = 250     # 回測分頁：近一年的交易日
+HIST_DAYS = 750     # 回測分頁：近三年的交易日
 
 
 def add_chips(results: list[dict], rules: dict, status: list) -> None:
@@ -230,7 +237,7 @@ def chip_score_at(r: dict, dates: list[str], upto: str, rules: dict) -> dict:
 
 def _closed_bars(r: dict) -> list[dict]:
     if r["market"] == "US":
-        bars = list(r["bars"])
+        bars = list(r.get("_all_bars") or r["bars"])
         if r.get("data_kind") == "盤中" and bars:
             bars = bars[:-1]
         return bars
@@ -253,11 +260,12 @@ def history_row(sub_bars: list[dict], chips) -> list:
             _r(ma.get("ma5")), _r(ma.get("ma10")), _r(ma.get("ma20")), ma.get("state"), 1 if ma.get("just_turned_bull") else 0,
             1 if ml.get("above") else 0, _r(ml.get("dist_pct")),
             _r(ind.volume_ratio(sub_bars)), _r(ind.rsi_wilder(closes), 1), _r(ind.atr_wilder(sub_bars), 3),
-            _r(ind.change_over(sub_bars, 5)), chip]
+            _r(ind.change_over(sub_bars, 5)), chip,
+            None if sub_bars[-1].get("open") is None else (1 if sub_bars[-1]["close"] > sub_bars[-1]["open"] else 0)]
 
 
 HIST_COLS = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
-             "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip"]
+             "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red"]
 
 
 def add_history(results: list[dict], chip_dates: list[str] | None, rules: dict,
@@ -369,6 +377,13 @@ def main() -> int:
     OUT.parent.mkdir(parents=True, exist_ok=True)
     snaps = {s["code"]: s.pop("snapshots", []) for s in data["stocks"]}
     history = data.pop("_history", None)
+    BARS_DIR.mkdir(parents=True, exist_ok=True)
+    for s in data["stocks"]:
+        s.pop("_all_bars", None)
+        cb = s.pop("_chart_bars", None)
+        if cb:
+            (BARS_DIR / f"{s['code']}.json").write_text(
+                json.dumps({"code": s["code"], "bars": cb}, ensure_ascii=False, separators=(",", ":")), "utf-8")
     if history:
         history["generated_at"] = data["generated_at"]
         HIST.write_text(json.dumps(history, ensure_ascii=False, separators=(",", ":")), "utf-8")

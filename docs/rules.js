@@ -16,8 +16,15 @@
     rsi_lo: 50, rsi_hi: 70,
     chg5_max: 10,        // 近 5 日漲幅上限 %
     chip_min: 15,        // 籌碼分門檻
+    vol_red: true,       // 爆大量（量比 ≥ volume_burst）要收紅K（收盤 > 開盤）才算數，爆量收黑可能是出貨
+    fees: true,          // 計入券商手續費
+    tax: true,           // 計入證券交易稅（賣出才收：個股 0.3%、ETF 0.1%）
+    fee_discount: 2.8,   // 台股手續費折數：預設國泰網路下單 2.8 折（10＝不打折）
+    fee_min: 1,          // 台股手續費每筆最低：國泰網路下單 1 元（很多券商是 20 元）
+    us_fee_pct: 0,       // 美股每筆手續費 %（複委託可改成例如 0.25）
     use_ma: true, use_vol: true, use_rsi: true, use_chg5: true, use_chips: true,
     trial: true,         // 只差一項（且距月線那條有過）→ 試單
+    hold_losers: false,  // true：虧損時不停損（不設第一段），只在保本以上才會出場
     stop_atr: 2,         // 第一段：進場價 − N×ATR
     be_atr: 2,           // 第二段：帳面獲利 ≥ N×ATR → 停損拉到成本
     tight_atr: 4,        // 第三段：帳面獲利 ≥ N×ATR …
@@ -30,7 +37,7 @@
   };
   /** 'YYYY-MM-DD' 是不是週六日（交易所不開，操盤手和回測都不在這天交易）。 */
   const isWeekend = (d) => { const k = new Date(d + "T00:00:00Z").getUTCDay(); return k === 0 || k === 6; };
-  const params = (th, p) => ({ ...DEFAULTS, vol_min: th.volume_confirm, ...(p || {}) });
+  const params = (th, p) => ({ ...DEFAULTS, vol_min: th.volume_confirm, ...((th && th.params) || {}), ...(p || {}) });
 
   const isNum = (n) => typeof n === "number" && isFinite(n);
   const r2 = (n, d) => (isNum(n) ? n.toLocaleString("zh-TW", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—");
@@ -52,9 +59,14 @@
       ok: !!ma && (ma.state === "多頭排列" || ma.just_turned_bull),
       miss: ma && ma.state ? `均線${ma.state}` : "均線資料不足" });
     const partial = s.volume_partial;
-    if (P.use_vol) c.push({ key: "vol", label: `量比 ≥${P.vol_min}`,
-      ok: !partial && isNum(i.volume_ratio) && i.volume_ratio >= P.vol_min,
-      miss: partial ? "盤中量未完整，收盤再確認量比" : isNum(i.volume_ratio) ? `量比僅 ${i.volume_ratio.toFixed(2)}` : "量比資料不足" });
+    const burstVol = isNum(i.volume_ratio) && i.volume_ratio >= (th.volume_burst || 1.5);
+    const blackK = P.vol_red && burstVol && i.red === false;   // 只看爆大量的日子；沒有開盤價資料時不擋
+    if (P.use_vol) c.push({ key: "vol", label: P.vol_red ? `量比 ≥${P.vol_min}（爆大量要收紅K）` : `量比 ≥${P.vol_min}`,
+      ok: !partial && isNum(i.volume_ratio) && i.volume_ratio >= P.vol_min && !blackK,
+      miss: partial ? "盤中量未完整，收盤再確認量比"
+        : !isNum(i.volume_ratio) ? "量比資料不足"
+        : i.volume_ratio < P.vol_min ? `量比僅 ${i.volume_ratio.toFixed(2)}`
+        : `爆大量 ${i.volume_ratio.toFixed(2)} 倍但收黑K，可能是出貨` });
     if (P.use_rsi) c.push({ key: "rsi", label: `RSI ${P.rsi_lo}–${P.rsi_hi}`,
       ok: isNum(i.rsi14) && i.rsi14 >= P.rsi_lo && i.rsi14 <= P.rsi_hi,
       miss: !isNum(i.rsi14) ? "RSI 資料不足" : i.rsi14 > P.rsi_hi ? `RSI ${i.rsi14.toFixed(0)} 偏熱` : `RSI ${i.rsi14.toFixed(0)} 偏弱` });
@@ -71,12 +83,23 @@
     return c;
   }
 
+  /** 一筆成交的手續費＋證交稅（賣出才有稅）。台股手續費 0.1425%×折數、每筆最低 fee_min 元，無條件捨去；
+   *  證交稅：個股 0.3%、ETF 0.1%。美股：us_fee_pct%。 */
+  function tradeCost(s, c, side, amount) {
+    if (!c) return 0;
+    if (currency(s) === "US") return c.fees ? (amount * (c.us_fee_pct || 0)) / 100 : 0;
+    const fee = c.fees ? Math.max(c.fee_min, Math.floor((amount * 0.001425 * c.fee_discount) / 10)) : 0;
+    const tax = c.tax !== false && side === "sell" ? Math.floor(amount * (s.type === "台股個股" ? 0.003 : 0.001)) : 0;
+    return fee + tax;
+  }
+
   /** 三段式停損停利線（只升不降）。回傳今天收盤後的新防守線與階段。 */
   function stopPlan(s, pos, P) {
     const i = s.ind, atr = i.atr14, close = i.close;
     const ma5 = i.ma && i.ma.ma5;
     const ml = i.month_line;
-    const base = isNum(pos.stop) ? pos.stop : isNum(atr) ? pos.avg_cost - P.stop_atr * atr : null;
+    let base = isNum(pos.stop) ? pos.stop : isNum(atr) ? pos.avg_cost - P.stop_atr * atr : null;
+    if (P.hold_losers && (pos.stage || 1) < 2 && isNum(base) && base < pos.avg_cost) base = null;   // 不認賠：還沒到保本前沒有停損
     const peak = Math.max(isNum(pos.peak) ? pos.peak : pos.avg_cost, close);
     if (!isNum(atr)) return { cur: base, next: base, peak, stage: pos.stage || 1 };
     const profit = close - pos.avg_cost;
@@ -89,6 +112,43 @@
     const next = Math.max(isNum(base) ? base : -Infinity, cand);
     return { cur: base, next: isFinite(next) ? next : base, peak, stage };
   }
+  /** 持股中的檢查清單（給個股卡片看）：每一項 hit＝條件已達到。順序同操盤手判斷順序：賣出 > 減碼 > 加碼。 */
+  function holdChecks(s, pos, th, p) {
+    if (!pos) return [];
+    const P = params(th, p);
+    const i = s.ind || {}, close = i.close, atr = i.atr14, d = digits(s);
+    const core = s.style === "存股";
+    const out = [];
+    if (!core) {
+      const plan = stopPlan(s, pos, P);
+      const stage = pos.stage || 1;
+      out.push({ key: "sell", act: "賣出",
+        label: isNum(plan.cur) ? `收盤跌破防守線 ${r2(plan.cur, d)}（${STAGE_TXT[stage]}）` : P.hold_losers ? "虧損時不停損，到保本後才設防守線" : "防守線資料不足",
+        hit: isNum(plan.cur) && close < plan.cur && pos.entry_date !== s.data_date,
+        note: isNum(plan.cur) ? `收 ${r2(close, d)}，離防守線 ${sg((close / plan.cur - 1) * 100)}` : "" });
+      if (isNum(atr)) {
+        const next = stage < 2 ? `獲利到 ${r2(pos.avg_cost + P.be_atr * atr, d)} 拉到保本` : stage < 3 ? `獲利到 ${r2(pos.avg_cost + P.tight_atr * atr, d)} 或距月線 >+${P.tight_month}% 改成收緊` : "已在最緊的第三段，線只會往上";
+        out.push({ key: "stage", act: "防守線", label: `下一段：${next}`, hit: false, info: true });
+      }
+    }
+    const take = isNum(atr) ? pos.avg_cost + P.take_atr * atr : null;
+    const lot = lotShares(s, "reduce");
+    out.push({ key: "reduce", act: "減碼",
+      label: `漲到成本＋${P.take_atr}×ATR${isNum(take) ? `＝${r2(take, d)}` : ""} 或 RSI>${P.take_rsi}，減 ${lot} 股`,
+      hit: !pos.reduced && pos.shares > lot && ((isNum(take) && close >= take) || (isNum(i.rsi14) && i.rsi14 > P.take_rsi)),
+      note: pos.reduced ? "這一輪已減碼過，下次加碼後才會再減" : pos.shares <= lot ? "部位太小，不再減碼" : `RSI ${isNum(i.rsi14) ? i.rsi14.toFixed(0) : "—"}` });
+    const allBuy = buyChecks(s, th, P).every((c) => c.ok);
+    const gap = isNum(atr) ? pos.last_buy_price + (core ? 0 : P.add_atr * atr) : null;
+    const spaced = core ? isNum(atr) && Math.abs(close - pos.last_buy_price) >= atr : isNum(gap) && close >= gap;
+    const maxed = !core && pos.buys >= P.max_buys;
+    out.push({ key: "add", act: "加碼",
+      label: core ? `再次符合全部買進標準，且和上次買價 ${r2(pos.last_buy_price, d)} 差 1×ATR 以上` :
+        `再次符合全部買進標準，且漲到上次買價＋${P.add_atr}×ATR${isNum(gap) ? `＝${r2(gap, d)}` : ""}`,
+      hit: allBuy && spaced && !maxed,
+      note: maxed ? `已買 ${pos.buys} 次，到上限 ${P.max_buys} 次` : `買進標準${allBuy ? "全部符合" : "還沒全部符合"}${core ? "" : `・已買 ${pos.buys}/${P.max_buys} 次`}` });
+    return out;
+  }
+
   const STAGE_TXT = { 1: "第一段：進場價−2×ATR 硬停損", 2: "第二段：保本", 3: "第三段：急漲後收緊" };
 
   /** ATR 參考價位（顯示用）：cost 有填就用成本，否則用最新價試算。 */
@@ -110,7 +170,7 @@
     if (ma && isNum(ma.ma5)) out.push(`五日線 ${r2(ma.ma5, d)}`);
     if (ma && ma.state) out.push(`均線${ma.state}${ma.just_turned_bull ? "（剛轉強）" : ""}`);
     if (isNum(i.volume_ratio)) {
-      const tag = s.volume_partial ? "（盤中累計）" : i.volume_ratio >= th.volume_burst ? "（爆大量）" : "";
+      const tag = s.volume_partial ? "（盤中累計）" : i.volume_ratio >= th.volume_burst ? (i.red === false ? "（爆量收黑）" : "（爆大量）") : "";
       out.push(`量比 ${i.volume_ratio.toFixed(2)}${tag}`);
     }
     if (isNum(i.rsi14)) out.push(`RSI ${i.rsi14.toFixed(0)}`);
@@ -151,7 +211,7 @@
     const below = ml && !ml.above;
     const bear = ma && ma.state === "空頭排列";
     const trap = s.chips && s.chips.trap && s.chips.trap.triggered;
-    const burst = !s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst;
+    const burst = !s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst && i.red !== false;
     const chipTotal = s.chips && isNum(s.chips.total) ? s.chips.total : null;
     const warnings = [];
     if (trap) warnings.push("假偏多警戒：留意隔天開高倒貨風險");
@@ -251,7 +311,8 @@
       warnings.push("籌碼分高但跌破月線，不能只靠籌碼轉買進");
     }
     return { action, confidence, holding, reason: `${facts(s, th).join("；")}。${why}。`, why,
-      trigger, invalidate, warnings, checks, passed, total: checks.length, exec, update, stop_atr: P.stop_atr };
+      trigger, invalidate, warnings, checks, passed, total: checks.length, exec, update, stop_atr: P.stop_atr,
+      costs: { fees: P.fees, tax: P.tax, fee_discount: P.fee_discount, fee_min: P.fee_min, us_fee_pct: P.us_fee_pct } };
   }
 
   function lotShares(s, kind) {
@@ -265,26 +326,32 @@
     const price = s.ind.close, date = s.data_date, e = a.exec;
     const atr = s.ind.atr14;
     const base = { date, code: s.code, name: s.name, market: s.market, action: a.action, price, shares: e.shares, reason: a.why };
-    if (e.type === "buy") {
-      const p = { shares: e.shares, avg_cost: price, buys: 1, last_buy_price: price, reduced: false,
-        entry_date: date, invested: price * e.shares, realized: 0, trial: !!e.trial,
-        stop: isNum(atr) ? price - (a.stop_atr || 2) * atr : null, peak: price, stage: 1 };
-      return { pos: p, record: base };
-    }
-    if (e.type === "add") {
+    const amount = price * e.shares;
+    if (e.type === "buy" || e.type === "add") {
+      const fee = tradeCost(s, a.costs, "buy", amount);
+      const rec = fee ? { ...base, fee } : base;
+      if (e.type === "buy") {
+        const p = { shares: e.shares, avg_cost: price, buys: 1, last_buy_price: price, reduced: false,
+          entry_date: date, invested: amount + fee, realized: -fee, trial: !!e.trial,
+          stop: isNum(atr) ? price - (a.stop_atr || 2) * atr : null, peak: price, stage: 1 };
+        return { pos: p, record: rec };
+      }
       const shares = pos.shares + e.shares;
-      const p = { ...pos, shares, avg_cost: (pos.avg_cost * pos.shares + price * e.shares) / shares,
-        buys: pos.buys + 1, last_buy_price: price, reduced: false, trial: false, invested: pos.invested + price * e.shares };
-      return { pos: withUpd(p), record: base };
+      const p = { ...pos, shares, avg_cost: (pos.avg_cost * pos.shares + amount) / shares,
+        buys: pos.buys + 1, last_buy_price: price, reduced: false, trial: false,
+        invested: pos.invested + amount + fee, realized: pos.realized - fee };
+      return { pos: withUpd(p), record: rec };
     }
-    const pnl = (price - pos.avg_cost) * e.shares;
+    const fee = tradeCost(s, a.costs, "sell", amount);
+    const pnl = (price - pos.avg_cost) * e.shares - fee;   // 已扣賣出手續費與證交稅
+    const rec = { ...base, pnl, ...(fee ? { fee } : {}) };
     if (e.type === "reduce") {
       const p = { ...pos, shares: pos.shares - e.shares, reduced: true, realized: pos.realized + pnl };
-      return { pos: withUpd(p), record: { ...base, pnl } };
+      return { pos: withUpd(p), record: rec };
     }
-    // sell：整筆結束，算這一輪的總損益
+    // sell：整筆結束，算這一輪的總損益（含買進時付的手續費）
     const total = pos.realized + pnl;
-    return { pos: null, record: { ...base, pnl, round: { entry_date: pos.entry_date, exit_date: date,
+    return { pos: null, record: { ...rec, round: { entry_date: pos.entry_date, exit_date: date,
       pnl: total, pct: (total / pos.invested) * 100 } } };
   }
 
@@ -319,7 +386,8 @@
     const i = s.ind;
     if (!i) return [];
     const t = [];
-    if (!s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst) t.push({ cls: "warn", text: `爆大量 ${i.volume_ratio.toFixed(1)} 倍` });
+    if (!s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst)
+      t.push({ cls: "warn", text: i.red === false ? `爆量收黑 ${i.volume_ratio.toFixed(1)} 倍，小心出貨` : `爆大量收紅 ${i.volume_ratio.toFixed(1)} 倍` });
     const ml = i.month_line;
     if (ml && ml.just_reclaimed) t.push({ cls: "up", text: "剛站上月線" });
     if (ml && ml.just_broke) t.push({ cls: "down", text: "剛跌破月線" });
@@ -333,7 +401,7 @@
   }
 
   const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, stopPlan, digits,
-    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend };
+    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend, tradeCost, holdChecks };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Rules = api;
 })(typeof window !== "undefined" ? window : globalThis);

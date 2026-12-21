@@ -187,6 +187,8 @@ def compute_all(bars, vol_confirm: float = 1.2, vol_burst: float = 1.5, sr_days:
     return {
         "bars_count": len(bars),
         "close": last["close"] if last else None,
+        "open": last.get("open") if last else None,
+        "red": (last["close"] > last["open"]) if (last and last.get("open") is not None) else None,
         "change_pct": pct(closes[-1], closes[-2]) if len(closes) >= 2 else None,
         "month_line": month_line(bars),
         "ma": ma_alignment(bars),

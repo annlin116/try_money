@@ -214,3 +214,11 @@ dialog h3 { margin-top: 0; }
 .form-grid label.chk input { width: auto; margin: 0; }
 .act { white-space: nowrap; }
 .bt-tbl td:first-child { white-space: nowrap; }
+
+/* 持股中檢查清單 */
+.checks.hold li.hit { color: var(--warn); }
+.checks.hold li.wait { color: var(--muted); }
+.checks.hold li.info { color: var(--muted); font-size: 13px; }
+
+.chart-range { display: flex; gap: 6px; margin: 4px 0 6px; }
+.chart-range button.on { background: var(--ti); background-size: 300% 100%; color: var(--ti-ink); border-color: transparent; }
