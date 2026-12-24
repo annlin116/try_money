@@ -147,8 +147,12 @@
     "fee_min": 1,
     "chip_min": 10,
     "exec_at": "next_open",
-    "max_loss_pct": 10,
-    "mkt_filter": true
+    "max_loss_pct": 8,
+    "mkt_filter": true,
+    "cool_stock_days": 5,
+    "cool_mkt_days": 5,
+    "cool_mkt_n": 2,
+    "cool_mkt_window": 5
   },
-  "_trader_params說明": "操盤手的規則開關（網站、操盤手、回測預設都吃這份）。hold_losers：true＝虧損時不停損；trial：true＝只差一項就先試單；vol_red：爆大量要收紅K才算；fees：計入券商手續費；tax：計入證交稅；fee_discount：手續費折數（國泰網路下單 2.8，10＝不打折）；fee_min：每筆最低手續費（國泰 1 元）；chip_min：籌碼分門檻（台股個股）；exec_at：next_open＝收盤判斷、隔天開盤成交，close＝當天收盤成交；max_loss_pct：單筆最多賠幾 %；mkt_filter：大盤（台股富邦台50、美股 VT）跌破月線時不開新倉"
+  "_trader_params說明": "操盤手的規則開關（網站、操盤手、回測預設都吃這份）。hold_losers：true＝虧損時不停損；trial：true＝只差一項就先試單；vol_red：爆大量要收紅K才算；fees：計入券商手續費；tax：計入證交稅；fee_discount：手續費折數（國泰網路下單 2.8，10＝不打折）；fee_min：每筆最低手續費（國泰 1 元）；chip_min：籌碼分門檻（台股個股）；exec_at：next_open＝收盤判斷、隔天開盤成交，close＝當天收盤成交；max_loss_pct：單筆最多賠幾 %；mkt_filter：大盤（台股富邦台50、美股 VT）跌破月線時不開新倉；cool_stock_days：單檔虧損出場後幾個交易日內不買回；cool_mkt_n／cool_mkt_window／cool_mkt_days：幾個交易日內虧損出場達幾筆，就暫停開新倉幾個交易日（台股、美股分開）"
 }

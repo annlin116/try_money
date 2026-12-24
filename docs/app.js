@@ -127,6 +127,7 @@ function renderAdvice() {
   $("#advice").innerHTML = `
     <h2><span class="ico">✦</span>今日操作建議</h2>
     <p class="sub xs muted">網站本身就是操盤手：固定規則、收盤後判斷、${Rules.params(th()).exec_at === "close" ? "當天收盤成交" : "下個交易日開盤成交"}，一檔一天最多成交一次（股癌話題尚未加入）</p>
+    ${pauseNote()}
     ${Rules.isWeekend(tpeNow().toISOString().slice(0, 10)) ? `<p class="xs warn" style="margin:6px 0 0">週末休市，操盤手不交易。下面是 ${esc(dayTxt(twDate || g.slice(0, 10)))}收盤後的持股狀態。</p>` : ""}
     <p class="xs muted" style="margin:6px 0 0">${g.slice(5, 10).replace("-", "/")} ${g.slice(11, 16)} 產生・行情 台股 ${esc(twDate || "—")}${usDate ? `、美股 ${esc(usDate)}` : ""}・籌碼資料 ${esc(chipDates.pop() || "—")}</p>
     <div class="overview">${esc(ov.text)}</div>
@@ -481,6 +482,7 @@ function standardsText() {
       P.hold_losers ? `虧損時不停損：還沒賺到 ${P.be_atr}×ATR 以前不設防守線。` : `① 剛進場：守「進場價−${P.stop_atr}×ATR」${P.max_loss_pct > 0 ? `，但最多只賠 ${P.max_loss_pct}%（兩者取較高的那條）` : ""}。`,
       `② 帳面獲利 ≥${P.be_atr}×ATR：防守線拉到成本（保本）。`,
       `③ 帳面獲利 ≥${P.tight_atr}×ATR 或距月線 >+${P.tight_month}%：改守「最高收盤−${P.trail_atr}×ATR」${P.trail_ma5 ? "和「五日線」兩者較高" : ""}。`,
+      ...(P.cool_stock_days > 0 || P.cool_mkt_days > 0 ? [`冷卻期：${P.cool_stock_days > 0 ? `虧損出場的股票 ${P.cool_stock_days} 個交易日內不買回` : ""}${P.cool_stock_days > 0 && P.cool_mkt_days > 0 ? "；" : ""}${P.cool_mkt_days > 0 ? `${P.cool_mkt_window} 個交易日內虧損出場達 ${P.cool_mkt_n} 筆，就暫停開新倉 ${P.cool_mkt_days} 個交易日（台股、美股分開算，已經抱著的照常管理）` : ""}。`] : []),
       `收盤跌破防守線 →「賣出」全部${P.exec_at === "close" ? "" : "，下一個交易日開盤賣出"}（買進當天不判斷）。賣出後回到空手，重新從「觀望」開始。開盤跳空時，實際成交價可能比防守線低。`,
     ]],
     ["五、加碼與減碼（持股中，沒跌破防守線時）", [
@@ -735,6 +737,13 @@ function wireManage() {
   if (tc) tc.onclick = () => { localStorage.removeItem(TKEY); renderSim(); };
 }
 
+function pauseNote() {
+  const g = SIM && SIM.guard, today = tpeNow().toISOString().slice(0, 10);
+  if (!g || !g.pause) return "";
+  const on = [["TW", "台股"], ["US", "美股"]].filter(([m]) => g.pause[m] && g.pause[m] >= today);
+  return on.length ? `<p class="xs warn" style="margin:6px 0 0">近期連續停損：${on.map(([m, n]) => `${n}暫停開新倉到 ${esc(dayTxt(g.pause[m]))}`).join("、")}，已經抱著的照常管理。</p>` : "";
+}
+
 function pendingList() {
   const P = (SIM && SIM.pending) || {};
   const rows = Object.entries(P);
@@ -789,6 +798,9 @@ const BT_FIELDS = [
   ]],
   ["出場（三段式防守線）", [
     ["max_loss_pct", "單筆最多賠 %（0＝不設）", 1],
+    ["cool_stock_days", "虧損出場後幾個交易日不買回（0＝不設）", 1],
+    ["cool_mkt_days", "連續停損後暫停開新倉幾天（0＝不設）", 1],
+    ["cool_mkt_n", "… 幾筆虧損出場觸發", 1], ["cool_mkt_window", "… 在幾個交易日內", 1],
     ["hold_losers", "虧損時不停損（還沒到保本前不賣）", "check"],
     ["stop_atr", "① 進場價 − N×ATR", 0.25], ["be_atr", "② 獲利 ≥ N×ATR 拉到保本", 0.25],
     ["tight_atr", "③ 獲利 ≥ N×ATR 收緊", 0.25], ["tight_month", "③ 或距月線 > N%", 0.5],

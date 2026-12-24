@@ -131,30 +131,57 @@
       if (meta) for (const row of meta.rows) { const x = decodeRow(H.cols, row, meta); mktWeak[m][x.date] = !!(x.ind.month_line && !x.ind.month_line.above); }
     }
     const weak = (m, d) => !!mktWeak[m][d];
+    // 一天一天、所有股票一起走：先全部開盤成交，再全部收盤判斷（冷卻期要看到當天所有出場）
+    const book = {};
     for (const [code, meta] of Object.entries(H.stocks)) {
       if (want && !want.has(code)) continue;
       if (o.market !== "all" && cur(meta.market) !== o.market) continue;
       if (!o.includeCore && meta.style === "存股") continue;
-      closes[code] = {};
-      let pos = null, pending = null;
+      const byDate = {};
       for (const row of meta.rows) {
         const snap = decodeRow(H.cols, row, meta);
         if (snap.date < o.from || snap.date > o.to || Rules.isWeekend(snap.date)) continue;
-        closes[code][snap.date] = snap.ind.close;
+        byDate[snap.date] = snap;
         dateSet.add(snap.date);
         if (meta.type === "台股個股") { chipDays++; if (snap.chipSkipped) chipSkipped++; }
-        const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
-          data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips,
-          market_weak: weak(cur(meta.market), snap.date) };
-        const r = Rules.step(s, pos, pending, th, o.params);
-        pos = r.pos; pending = r.pending;
-        for (const rec of r.records) {
-          trades.push(rec);
-          if (rec.round) rounds.push({ code, name: meta.name, market: meta.market, ...rec.round });
-        }
       }
-      if (pending) unfilled.push({ code, name: meta.name, ...pending });
-      if (pos) positions[code] = { ...pos, name: meta.name, market: meta.market, style: meta.style, last_close: closes[code][[...Object.keys(closes[code])].pop()] };
+      book[code] = { meta, byDate, pos: null, pending: null };
+      closes[code] = {};
+    }
+    const guard = Rules.newGuard();
+    const take = (code, meta, recs) => {
+      for (const rec of recs) {
+        trades.push(rec);
+        if (rec.round) rounds.push({ code, name: meta.name, market: meta.market, ...rec.round });
+        Rules.guardRecord(guard, rec, th, o.params);
+      }
+    };
+    const sOf = (code, b, snap) => ({ code, name: b.meta.name, type: b.meta.type, style: b.meta.style, market: b.meta.market,
+      data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips, market_weak: weak(cur(b.meta.market), snap.date) });
+    for (const d of [...dateSet].sort()) {
+      for (const [code, b] of Object.entries(book)) {
+        const snap = b.byDate[d];
+        if (!snap) continue;
+        closes[code][d] = snap.ind.close;
+        if (!b.pending) continue;
+        const f = Rules.fill(sOf(code, b, snap), b.pos, b.pending);
+        b.pos = f.pos; b.pending = null;
+        take(code, b.meta, f.records);
+      }
+      for (const [code, b] of Object.entries(book)) {
+        const snap = b.byDate[d];
+        if (!snap) continue;
+        const s = sOf(code, b, snap);
+        if (!b.pos) s.block_new = Rules.guardBlock(guard, s, th, o.params);
+        const r = Rules.decide(s, b.pos, th, o.params);
+        b.pos = r.pos; b.pending = r.pending;
+        take(code, b.meta, r.records);
+      }
+    }
+    for (const [code, b] of Object.entries(book)) {
+      if (b.pending) unfilled.push({ code, name: b.meta.name, ...b.pending });
+      const ds = Object.keys(closes[code]);
+      if (b.pos) positions[code] = { ...b.pos, name: b.meta.name, market: b.meta.market, style: b.meta.style, last_close: closes[code][ds[ds.length - 1]] };
     }
     const openRounds = Object.entries(positions).map(([code, p]) => openRound(code, p, p.last_close));
     trades.sort((a, b) => a.date.localeCompare(b.date) || a.code.localeCompare(b.code));

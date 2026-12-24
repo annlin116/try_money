@@ -12,7 +12,7 @@ const R = require("../docs/rules.js");
 const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 7;   // 7：手動紀錄固定日期價格；   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
+const VERSION = 8;   // 8：冷卻期（單檔、全場）、硬停損 8%；7：   // 7：手動紀錄固定日期價格；   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
 // 版本：2＝台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
@@ -116,33 +116,60 @@ function run({ watch, snapshots, state, now, manual, history }) {
     for (const x of snapshots[idx] || []) weakOf[m][x.date] = !!(x.ind && x.ind.month_line && !x.ind.month_line.above);
   }
 
+  // 一天一天、所有股票一起走：先全部開盤成交，再全部收盤判斷（冷卻期要看到當天所有虧損出場）
+  state.guard = state.guard || R.newGuard();
+  const todo = {};   // date → [{meta, snap}]
   for (const meta of watch.stocks) {
     const code = meta.code;
-    const snaps = (snapshots[code] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
-    for (const snap of snaps) {
+    for (const snap of snapshots[code] || []) {
       if (state.processed[code] && snap.date <= state.processed[code]) continue;
       if (R.isWeekend(snap.date)) continue;                       // 週六日不交易
-      if (state.trades.some((t) => t.code === code && t.date === snap.date)) {   // 這天已經成交過（例如手動新增）
-        state.processed[code] = snap.date;
-        continue;
+      (todo[snap.date] = todo[snap.date] || []).push({ meta, snap });
+    }
+  }
+  const sOf = (meta, snap) => ({ code: meta.code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
+    data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips,
+    market_weak: !!weakOf[meta.market === "US" ? "US" : "TW"][snap.date] });
+  const book = (meta, records) => {
+    for (const record of records) {
+      record.backtest = initial;
+      state.trades.push(record);
+      if (record.round) state.rounds.push({ code: meta.code, name: meta.name, market: meta.market, ...record.round, backtest: initial });
+      R.guardRecord(state.guard, record, th);
+    }
+  };
+  for (const date of Object.keys(todo).sort()) {
+    const items = todo[date].filter(({ meta }) => {
+      if (state.trades.some((t) => t.code === meta.code && t.date === date)) {   // 這天已經成交過（例如手動新增）
+        state.processed[meta.code] = date;
+        return false;
       }
-      const s = { code, name: meta.name, type: meta.type, style: meta.style, market: meta.market,
-        data_date: snap.date, volume_partial: false, ind: snap.ind, chips: snap.chips,
-        market_weak: !!weakOf[meta.market === "US" ? "US" : "TW"][snap.date] };
+      return true;
+    });
+    const filled = {};
+    for (const { meta, snap } of items) {                           // 開盤：成交前一天的掛單
+      const pend = state.pending[meta.code];
+      if (!pend) continue;
+      const f = R.fill(sOf(meta, snap), state.positions[meta.code] || null, pend);
+      if (f.pos) state.positions[meta.code] = f.pos; else delete state.positions[meta.code];
+      delete state.pending[meta.code];
+      filled[meta.code] = f.records.map((r) => r.action);
+      book(meta, f.records);
+    }
+    for (const { meta, snap } of items) {                           // 收盤：判斷今天的動作
+      const code = meta.code;
+      const s = sOf(meta, snap);
       const pos = state.positions[code] || null;
-      const { pos: next, pending, records, a } = R.step(s, pos, state.pending[code] || null, th);
-      for (const record of records) {
-        record.backtest = initial;
-        state.trades.push(record);
-        if (record.round) state.rounds.push({ code, name: meta.name, market: meta.market, ...record.round, backtest: initial });
-      }
+      if (!pos) s.block_new = R.guardBlock(state.guard, s, th);
+      const { pos: next, pending, records, a } = R.decide(s, pos, th);
+      book(meta, records);
       if (next) state.positions[code] = next; else delete state.positions[code];
       if (pending) state.pending[code] = pending; else delete state.pending[code];
-      state.last[code] = { date: snap.date, action: a.action, confidence: a.confidence, reason: a.reason,
+      state.last[code] = { date, action: a.action, confidence: a.confidence, reason: a.reason,
         trigger: a.trigger, warnings: a.warnings, passed: a.passed, total: a.total,
-        pending: pending ? pending.action : null, filled: records.map((r) => r.action) };
-      state.processed[code] = snap.date;
-      if (initial) state.backtest.until[code] = snap.date;
+        pending: pending ? pending.action : null, filled: (filled[code] || []).concat(records.map((r) => r.action)) };
+      state.processed[code] = date;
+      if (initial) state.backtest.until[code] = date;
     }
   }
   state.updated_at = now;

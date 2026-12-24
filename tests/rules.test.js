@@ -293,7 +293,7 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 7);
+  assert.equal(st.version, 8);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });
 
@@ -542,4 +542,48 @@ test("手動新增留空的日期價格：第一次決定後記住，改版重�
   st = SIM.run({ watch: W2, snapshots: { VT: [sn("2026-12-18", 150), sn("2026-12-21", 155)] }, state: st, now: "t2", manual: m });
   assert.equal(st.trades.find((x) => x.manual_id === "vt").date, "2026-12-18");
   assert.equal(st.trades.find((x) => x.manual_id === "vt").price, 150);
+});
+
+// ---- 冷卻期 ----
+test("冷卻期：單檔虧損出場後 5 個交易日內不買回（週末不算）", () => {
+  const P = { cool_stock_days: 5, cool_mkt_days: 0 };
+  const g = R.newGuard();
+  R.guardRecord(g, { action: "賣出", code: "2330", market: "TWSE", date: "2026-12-17", round: { pnl: -100 } }, TH, P);
+  assert.match(R.guardBlock(g, stock({ code: "2330", data_date: "2026-12-24" }), TH, P), /不再買回/);   // 第 5 個交易日
+  assert.equal(R.guardBlock(g, stock({ code: "2330", data_date: "2026-12-25" }), TH, P), null);
+  assert.equal(R.guardBlock(g, stock({ code: "2454", data_date: "2026-12-18" }), TH, P), null);       // 別檔不受影響
+  // 賺錢出場不冷卻
+  const g2 = R.newGuard();
+  R.guardRecord(g2, { action: "賣出", code: "2330", market: "TWSE", date: "2026-12-17", round: { pnl: 100 } }, TH, P);
+  assert.equal(R.guardBlock(g2, stock({ code: "2330", data_date: "2026-12-18" }), TH, P), null);
+});
+
+test("冷卻期：5 個交易日內 2 筆虧損出場 → 同市場暫停開新倉 5 個交易日；美股不受台股影響", () => {
+  const P = { cool_stock_days: 0, cool_mkt_days: 5, cool_mkt_n: 2, cool_mkt_window: 5 };
+  const g = R.newGuard();
+  const loss = (code, date) => R.guardRecord(g, { action: "賣出", code, market: "TWSE", date, round: { pnl: -1 } }, TH, P);
+  loss("2330", "2026-12-14");
+  assert.equal(R.guardBlock(g, stock({ code: "3037", data_date: "2026-12-15" }), TH, P), null);   // 只有 1 筆
+  loss("2454", "2026-12-17");
+  assert.match(R.guardBlock(g, stock({ code: "3037", data_date: "2026-12-18" }), TH, P), /暫停開新倉/);
+  assert.equal(R.guardBlock(g, stock({ code: "3037", data_date: "2026-12-25" }), TH, P), null);   // 12/24 之後解除
+  assert.equal(R.guardBlock(g, stock({ code: "NVDA", market: "US", data_date: "2026-12-18" }), TH, P), null);
+  // 被擋時：全部符合也只能觀望，原因寫清楚
+  const a = R.trade(stock({ block_new: "近期連續停損，台股暫停開新倉到 12/24" }), null, TH);
+  assert.equal(a.action, "觀望");
+  assert.match(a.why, /暫停開新倉/);
+});
+
+test("回測：冷卻期會擋掉虧損出場後的重新買進", () => {
+  const cols = ["date", "close", "ma5", "ma10", "ma20", "ma_state", "turned_bull", "above_month", "month_dist",
+    "volume_ratio", "rsi14", "atr14", "chg5_pct", "chip", "red", "open"];
+  const row = (d, c) => [d, c, 104, 102, 100, "多頭排列", 0, 1, 5, 1.3, 60, 2, 4, 0, 1, c];
+  // 12/14 買進訊號 → 12/15 開盤 105 成交；12/16 收 99 跌破 101 → 12/17 開盤賣出；12/17、12/18 又全部符合
+  const rows = [row("2026-12-14", 105), row("2026-12-15", 105), row("2026-12-16", 99), row("2026-12-17", 105), row("2026-12-18", 105), row("2026-12-21", 105)];
+  rows[3][15] = 100;   // 12/17 開盤 100 賣出 → 虧損出場
+  const history = { cols, stocks: { NVDA: { name: "NVIDIA", market: "US", type: "美股個股", rows } } };
+  const run = (p) => BT.backtest({ history, from: "2026-12-01", to: "2026-12-31", th: TH, params: p, market: "all", includeCore: true });
+  const off = run({ cool_stock_days: 0 }), on = run({ cool_stock_days: 5 });
+  assert.ok(off.trades.filter((t) => t.action === "買進").length >= 2);
+  assert.equal(on.trades.filter((t) => t.action === "買進").length, 1);
 });

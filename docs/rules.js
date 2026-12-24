@@ -28,6 +28,9 @@
     max_loss_pct: 0,     // 單筆硬上限停損 %（0＝不設）；例如 10：最多賠 10% 就出場
     exec_at: "next_open", // 成交時點：next_open＝收盤判斷、隔天開盤成交（網站晚上才更新，實際也是隔天才下單）；close＝當天收盤
     mkt_filter: false,   // 大盤跌破月線時不開新倉（台股看富邦台50、美股看 VT；存股不受影響）
+    cool_stock_days: 0,  // 單檔冷卻：虧損出場後 N 個交易日內不買回（0＝不設）
+    cool_mkt_n: 2, cool_mkt_window: 5,   // 全場冷卻：N 個交易日內虧損出場達 cool_mkt_n 筆…
+    cool_mkt_days: 0,    // …就暫停開新倉 N 個交易日（0＝不設；台股、美股分開算）
     stop_atr: 2,         // 第一段：進場價 − N×ATR
     be_atr: 2,           // 第二段：帳面獲利 ≥ N×ATR → 停損拉到成本
     tight_atr: 4,        // 第三段：帳面獲利 ≥ N×ATR …
@@ -293,6 +296,9 @@
       }
       const pnl = (close / pos.avg_cost - 1) * 100;
       why += `。持有 ${pos.shares} 股、均價 ${r2(pos.avg_cost, d)}（${sg(pnl)}）${pos.trial ? "，目前是試單部位" : ""}`;
+    } else if (allBuy && s.block_new) {
+      action = "觀望"; confidence = "中";
+      why = `買進標準全部符合，但${s.block_new}`;
     } else if (allBuy && P.mkt_filter && s.market_weak) {
       action = "觀望"; confidence = "中";
       why = `買進標準全部符合，但大盤（${currency(s) === "US" ? "VT" : "富邦台50"}）跌破月線，暫不開新倉`;
@@ -302,7 +308,7 @@
       why = `符合全部買進標準，以收盤價買進 ${lotShares(s, "buy")} 股`;
       exec = { type: "buy", shares: lotShares(s, "buy") };
       if (isNum(atr)) trigger = `買進後收盤跌破 ${r2(close - P.stop_atr * atr, d)}（進場價−${P.stop_atr}×ATR）就賣出`;
-    } else if (trialOk && !(P.mkt_filter && s.market_weak)) {
+    } else if (trialOk && !s.block_new && !(P.mkt_filter && s.market_weak)) {
       const miss = checks.find((c) => !c.ok);
       action = "試單"; confidence = "低";
       why = `只差一項（${miss.miss}），先輕倉試單 ${lotShares(s, "add")} 股，之後全部符合再補滿`;
@@ -366,14 +372,8 @@
       pnl: total, pct: (total / pos.invested) * 100 } } };
   }
 
-  /**
-   * 一檔股票走一個交易日（操盤手 sim.js 和回測共用）：
-   * ① 有前一天收盤後掛的單 → 用今天開盤價成交（沒有開盤價就用收盤價）；
-   * ② 用今天收盤資料判斷動作；exec_at＝next_open 時掛單到下一個交易日，close 時當場成交。
-   * 防守線、最高收盤這類「線」的更新在收盤當下就生效。
-   */
-  function step(s, pos, pending, th, p) {
-    const P = params(th, p);
+  /** 開盤：成交前一天收盤後掛的單（沒有開盤價就用收盤價）。 */
+  function fill(s, pos, pending) {
     const records = [];
     if (pending) {
       const px = isNum(s.ind.open) ? s.ind.open : s.ind.close;
@@ -384,19 +384,62 @@
         pos = r.pos;
         if (r.record) { r.record.decided = pending.decided; r.record.exec_at = "open"; records.push(r.record); }
       }
-      pending = null;
     }
+    return { pos, records };
+  }
+
+  /** 收盤：判斷今天的動作；exec_at＝next_open 時掛單到下一個交易日，close 時當場成交。防守線更新當下生效。 */
+  function decide(s, pos, th, p) {
+    const P = params(th, p);
     const a = trade(s, pos, th, p);
     if (a.exec && P.exec_at !== "close") {
       pos = applyExec(pos, { ...a, exec: null }, s).pos;
-      pending = { decided: s.data_date, action: a.action, why: a.why, exec: a.exec, costs: a.costs,
-        stop_atr: a.stop_atr, atr: s.ind.atr14 };
-    } else {
-      const r = applyExec(pos, a, s);
-      pos = r.pos;
-      if (r.record) records.push(r.record);
+      return { pos, records: [], a, pending: { decided: s.data_date, action: a.action, why: a.why, exec: a.exec,
+        costs: a.costs, stop_atr: a.stop_atr, atr: s.ind.atr14 } };
     }
-    return { pos, pending, records, a };
+    const r = applyExec(pos, a, s);
+    return { pos: r.pos, records: r.record ? [r.record] : [], a, pending: null };
+  }
+
+  /** 一檔股票走一個交易日（單檔測試用）：先 fill 再 decide。 */
+  function step(s, pos, pending, th, p) {
+    const f = fill(s, pos, pending);
+    const d = decide(s, f.pos, th, p);
+    return { pos: d.pos, pending: d.pending, records: f.records.concat(d.records), a: d.a };
+  }
+
+  /* ---------- 冷卻期（跨股票的煞車） ---------- */
+  /** 往後數 n 個平日（週六日不算；國定假日不另外扣）。 */
+  function addWeekdays(d, n) {
+    const t = new Date(d + "T00:00:00Z");
+    let k = 0;
+    const dir = n < 0 ? -1 : 1;
+    while (k < Math.abs(n)) { t.setUTCDate(t.getUTCDate() + dir); const w = t.getUTCDay(); if (w !== 0 && w !== 6) k++; }
+    return t.toISOString().slice(0, 10);
+  }
+  const newGuard = () => ({ stockLoss: {}, losses: { TW: [], US: [] }, pause: { TW: null, US: null } });
+  /** 今天這檔能不能開新倉；不能就回傳原因。 */
+  function guardBlock(g, s, th, p) {
+    if (!g) return null;
+    const P = params(th, p), d = s.data_date, m = currency(s);
+    const last = g.stockLoss[s.code];
+    if (P.cool_stock_days > 0 && last && d >= last && d <= addWeekdays(last, P.cool_stock_days))
+      return `${last.slice(5).replace("-", "/")} 才虧損出場，${P.cool_stock_days} 個交易日內不再買回`;
+    if (P.cool_mkt_days > 0 && g.pause[m] && d <= g.pause[m])
+      return `近期連續停損，${m === "US" ? "美股" : "台股"}暫停開新倉到 ${g.pause[m].slice(5).replace("-", "/")}`;
+    return null;
+  }
+  /** 記錄一筆成交：虧損出場會觸發冷卻。 */
+  function guardRecord(g, rec, th, p) {
+    if (!g || rec.action !== "賣出" || !rec.round || rec.round.pnl >= 0) return;
+    const P = params(th, p), m = rec.market === "US" ? "US" : "TW";
+    g.stockLoss[rec.code] = rec.date;
+    const from = addWeekdays(rec.date, -(P.cool_mkt_window - 1));
+    g.losses[m] = g.losses[m].filter((d) => d >= from).concat(rec.date);
+    if (P.cool_mkt_days > 0 && g.losses[m].length >= P.cool_mkt_n) {
+      const until = addWeekdays(rec.date, P.cool_mkt_days);
+      if (!g.pause[m] || until > g.pause[m]) g.pause[m] = until;
+    }
   }
 
   /** 整體看法：只做計數與排序，不臆測。items：[{s, a}] */
@@ -445,7 +488,8 @@
   }
 
   const api = { trade, advise: trade, applyExec, overview, buyChecks, signalTags, stopLevels, stopPlan, digits,
-    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend, tradeCost, holdChecks, step };
+    lotShares, LOTS, MAX_BUYS, DEFAULTS, params, isWeekend, tradeCost, holdChecks, step, fill, decide,
+    newGuard, guardBlock, guardRecord, addWeekdays };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Rules = api;
 })(typeof window !== "undefined" ? window : globalThis);
