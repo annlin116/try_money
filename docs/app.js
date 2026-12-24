@@ -61,6 +61,17 @@ function marketWeak(s) {
   return !!(ml && !ml.above);
 }
 
+// 美股資料是否落後：紐約時間收盤（16:00）後還停在前一個交易日（不含假日判斷，休市日也可能出現）
+function usLagging(s) {
+  if (!s || s.market !== "US" || !s.data_date) return false;
+  const ny = new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const d = new Date(ny);
+  if (ny.getHours() < 16) d.setDate(d.getDate() - 1);
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
+  const want = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return s.data_date < want;
+}
+
 function actionFor(s) {
   const T = th();
   const pos = simPos(s.code);
@@ -70,10 +81,17 @@ function actionFor(s) {
     const rec = { ...fresh, action: last.action, confidence: last.confidence, reason: last.reason,
       trigger: last.trigger, warnings: last.warnings || [], holding: !!pos || last.action === "賣出", preview: false };
     const filled = (last.filled || []).filter(Boolean);
+    if (last.intraday) {
+      // 台股盤中更新：有動作就已經用當時價格成交
+      const hm = (last.time || "").slice(11, 16);
+      return { ...rec, holding: !!pos || filled.includes("賣出"),
+        preview: filled.length ? `今天盤中${hm ? ` ${hm}` : ""} 已${filled.join("、")}` : `盤中 ${hm} 判斷，收盤後再確認一次` };
+    }
     if (last.pending) {
       // 收盤判斷、下個交易日開盤才成交
+      const lag = usLagging(s) ? "；美股最新一天的資料還沒抓到，下次更新補上" : "";
       return { ...rec, holding: !!pos, pendingTxt: last.pending,
-        preview: `下個交易日開盤${last.pending}${filled.length ? `；今天開盤已${filled.join("、")}` : ""}` };
+        preview: `${dayTxt(last.date)}收盤決定${last.pending}，下個交易日開盤成交（還沒成交，持股先留著${lag}）${filled.length ? `；開盤已${filled.join("、")}` : ""}` };
     }
     if (filled.length) {
       return { ...rec, holding: !!pos, preview: `${actionIsToday(s) ? "今天" : dayTxt(last.date)}開盤已${filled.join("、")}` };
@@ -126,7 +144,7 @@ function renderAdvice() {
   $("#advice").hidden = false;
   $("#advice").innerHTML = `
     <h2><span class="ico">✦</span>今日操作建議</h2>
-    <p class="sub xs muted">網站本身就是操盤手：固定規則、收盤後判斷、${Rules.params(th()).exec_at === "close" ? "當天收盤成交" : "下個交易日開盤成交"}，一檔一天最多成交一次（股癌話題尚未加入）</p>
+    <p class="sub xs muted">網站本身就是操盤手：固定規則；台股盤中更新時當場成交、收盤後更新的隔天開盤成交，一檔一天最多成交一次（股癌話題尚未加入）</p>
     ${pauseNote()}
     ${Rules.isWeekend(tpeNow().toISOString().slice(0, 10)) ? `<p class="xs warn" style="margin:6px 0 0">週末休市，操盤手不交易。下面是 ${esc(dayTxt(twDate || g.slice(0, 10)))}收盤後的持股狀態。</p>` : ""}
     <p class="xs muted" style="margin:6px 0 0">${g.slice(5, 10).replace("-", "/")} ${g.slice(11, 16)} 產生・行情 台股 ${esc(twDate || "—")}${usDate ? `、美股 ${esc(usDate)}` : ""}・籌碼資料 ${esc(chipDates.pop() || "—")}</p>
@@ -475,7 +493,7 @@ function standardsText() {
     ]],
     ["三、買進（空手時）", [
       `買進標準：站上月線且距月線 0～+${P.month_max}%、均線多頭排列或剛轉強、量比 ≥${P.vol_min}${P.vol_red ? "（爆大量要收紅K，收黑可能是出貨）" : ""}、RSI ${P.rsi_lo}–${P.rsi_hi}、近 5 日漲幅 ≤+${P.chg5_max}%、籌碼分 ≥+${P.chip_min} 且無假偏多（ETF／美股免看籌碼）。`,
-      `全部符合 →「買進」台股 1 張、美股 2 股。${P.exec_at === "close" ? "以當天收盤價成交。" : "收盤後判斷、下一個交易日開盤價成交（網站晚上才更新，實際也是隔天才下單）。"}${P.mkt_filter ? "大盤跌破月線時（台股看富邦台50、美股看 VT）不開新倉，已經抱著的照常管理。" : ""}${P.trial ? `只差一項、而且距月線那條有過 →「試單」半張／1 股，之後全部符合再補滿。` : "不做試單：沒全部符合就「觀望」。"}`,
+      `全部符合 →「買進」台股 1 張、美股 2 股。${P.exec_at === "close" ? "以當天收盤價成交。" : "成交時點看網站什麼時候更新：台股盤中更新（早上、中午）出現的動作，用當時價格成交，量比改看「預估全天量」；收盤後（晚上）更新出現的，下一個交易日開盤成交。美股都是收盤後判斷、下一個交易日開盤成交。"}${P.mkt_filter ? "大盤跌破月線時（台股看富邦台50、美股看 VT）不開新倉，已經抱著的照常管理。" : ""}${P.trial ? `只差一項、而且距月線那條有過 →「試單」半張／1 股，之後全部符合再補滿。` : "不做試單：沒全部符合就「觀望」。"}`,
       "跌破月線的股票不會因為籌碼分高就變成買進。週六日不交易，一檔一天最多成交一次。",
     ]],
     ["四、賣出（防守線，只升不降）", [
@@ -483,7 +501,7 @@ function standardsText() {
       `② 帳面獲利 ≥${P.be_atr}×ATR：防守線拉到成本（保本）。`,
       `③ 帳面獲利 ≥${P.tight_atr}×ATR 或距月線 >+${P.tight_month}%：改守「最高收盤−${P.trail_atr}×ATR」${P.trail_ma5 ? "和「五日線」兩者較高" : ""}。`,
       ...(P.cool_stock_days > 0 || P.cool_mkt_days > 0 ? [`冷卻期：${P.cool_stock_days > 0 ? `虧損出場的股票 ${P.cool_stock_days} 個交易日內不買回` : ""}${P.cool_stock_days > 0 && P.cool_mkt_days > 0 ? "；" : ""}${P.cool_mkt_days > 0 ? `${P.cool_mkt_window} 個交易日內虧損出場達 ${P.cool_mkt_n} 筆，就暫停開新倉 ${P.cool_mkt_days} 個交易日（台股、美股分開算，已經抱著的照常管理）` : ""}。`] : []),
-      `收盤跌破防守線 →「賣出」全部${P.exec_at === "close" ? "" : "，下一個交易日開盤賣出"}（買進當天不判斷）。賣出後回到空手，重新從「觀望」開始。開盤跳空時，實際成交價可能比防守線低。`,
+      `跌破防守線 →「賣出」全部（買進當天不判斷）：台股盤中更新時價格已經在防守線下，就用當時價格賣；收盤後才發現的，下一個交易日開盤賣。賣出後回到空手，重新從「觀望」開始。開盤跳空時，實際成交價可能比防守線低。`,
     ]],
     ["五、加碼與減碼（持股中，沒跌破防守線時）", [
       `減碼：漲到均價＋${P.take_atr}×ATR 或 RSI>${P.take_rsi} → 賣台股半張、美股 1 股；這一輪減過就不再減，直到下次加碼。部位不大於減碼量時不減。`,
@@ -494,7 +512,7 @@ function standardsText() {
     ["六、交易成本", [
       P.fees ? `手續費：成交金額 × 0.1425% × ${P.fee_discount} 折，元以下捨去，每筆最低 ${P.fee_min} 元（預設國泰網路下單）。` : "手續費：不計。",
       P.tax ? "證交稅：賣出時收，個股 0.3%、ETF 0.1%。" : "證交稅：不計。",
-      `只用收盤資料判斷；盤中看到的動作是試算，收盤才算數${P.exec_at === "close" ? "" : "，下一個交易日開盤成交"}。卡片上的「ATR 參考價位」只是參考，操盤手以上面的防守線為準。`,
+      "一檔一天最多成交一次（開盤成交前一晚的掛單不算）。防守線只在收盤時更新。回測沒有盤中資料，一律用「收盤判斷、隔天開盤成交」計算。卡片上的「ATR 參考價位」只是參考，操盤手以上面的防守線為準。",
     ]],
   ];
 }
@@ -568,10 +586,10 @@ function renderSim() {
     return `<div class="trade"><div class="trade-top"><span><span class="act act-${t.action}">${t.action}</span> <b>${esc(t.name)}</b> <span class="xs muted">${esc(t.code)}</span>${t.manual ? `<span class="bt">補登</span>` : t.backtest ? `<span class="bt">回測</span>` : ""}</span>
       <span class="xs muted">${esc(t.date)}</span></div>
       <div class="sm num">${fmt(t.shares, 0)} 股 @ ${fmt(t.price, d)}${isNum(t.pnl) ? `　<span class="${dirCls(t.pnl)}">${money(t.pnl, t.market === "US" ? "US" : "TW")}</span>` : ""}${t.round ? `　<span class="xs ${dirCls(t.round.pct)}">這一輪 ${fmtPct(t.round.pct, 1)}</span>` : ""}</div>
-      <div class="why">${t.decided ? `${esc(dayTxt(t.decided))}收盤決定、${esc(dayTxt(t.date))}開盤成交。` : ""}${esc(t.reason || "")}</div></div>`;
+      <div class="why">${t.exec_at === "intraday" ? `${esc(dayTxt(t.date))}盤中 ${esc((t.time || "").slice(11, 16))} 用當時價格成交。` : t.decided ? `${esc(dayTxt(t.decided))}收盤決定、${esc(dayTxt(t.date))}開盤成交。` : ""}${esc(t.reason || "")}</div></div>`;
   }).join("");
   el.innerHTML = `<h2><span class="ico">◎</span>模擬操盤</h2>
-    <p class="sub xs muted">網站依「評分標準」的操盤手規則自動下單：收盤後判斷、${Rules.params(th()).exec_at === "close" ? "當天收盤價成交" : "下個交易日開盤價成交"}，扣掉手續費（國泰網路下單 2.8 折）與證交稅。${btDates.length ? `一開始用最近 8 個交易日回測（到 ${esc(btDates.sort().pop())}），之後每天收盤自動記帳。` : ""}</p>
+    <p class="sub xs muted">網站依「評分標準」的操盤手規則自動下單：台股盤中更新時用當時價格成交，收盤後更新的下個交易日開盤成交；扣掉手續費（國泰網路下單 2.8 折）與證交稅。${btDates.length ? `一開始用最近 8 個交易日回測（到 ${esc(btDates.sort().pop())}），之後每天收盤自動記帳。` : ""}</p>
     <div class="stat-grid">
       ${healthCards(st, statCard)}
     </div>

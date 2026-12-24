@@ -12,7 +12,7 @@ const R = require("../docs/rules.js");
 const BT = require(path.join(__dirname, "..", "docs", "backtest.js"));
 
 const ROOT = path.resolve(__dirname, "..");
-const VERSION = 8;   // 8：冷卻期（單檔、全場）、硬停損 8%；7：   // 7：手動紀錄固定日期價格；   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
+const VERSION = 9;   // 9：台股盤中更新時當場成交；8：   // 8：冷卻期（單檔、全場）、硬停損 8%；7：   // 7：手動紀錄固定日期價格；   // 6：隔天開盤成交、硬停損、大盤濾網；   // 5：國泰網路下單手續費（2.8 折、最低 1 元）；4：爆量要收紅K、計入手續費與證交稅、預設不試單
 // 版本：2＝台股 1 張／半張、美股 2 股／1 股；3：三段式防守線＋分級進場
 const DATA = process.env.SIM_DATA_DIR || path.join(ROOT, "docs", "data");  // 測試時可指定別的資料夾
 
@@ -97,6 +97,52 @@ function applyManual(state, manual, watch, snapshots) {
   }
 }
 
+/**
+ * 台股盤中（早上、中午那幾次更新）：
+ * ① 前一晚收盤後掛的單，用今天開盤價成交；② 用目前價格判斷，要動作就用目前價格當場成交。
+ * 一檔一天最多盤中成交一次；盤中成交過的，晚上收盤那次不再判斷。防守線只在收盤時更新。
+ */
+function intradayPhase(state, watch, th, sOf, book, weakOf) {
+  state.intraday = state.intraday || {};
+  const live = watch.stocks.filter((m) => m.market !== "US" && m.data_kind === "盤中" && m.ind && m.data_date && !R.isWeekend(m.data_date));
+  if (!live.length) return;
+  const date = live[0].data_date;
+  for (const k of Object.keys(state.intraday)) if (state.intraday[k] !== date) delete state.intraday[k];
+  // 大盤（富邦台50）盤中有沒有跌破月線
+  const P = R.params(th);
+  const idx = watch.stocks.find((m) => m.code === (P.mkt_tw || "006208"));
+  const weakNow = idx && idx.data_date === date && idx.ind && idx.ind.month_line ? !idx.ind.month_line.above : !!weakOf.TW[date];
+  for (const meta of live) {
+    const code = meta.code;
+    if (meta.data_date !== date || (state.processed[code] && state.processed[code] >= date)) continue;
+    if (state.intraday[code] === date) continue;                     // 今天盤中已經成交過
+    if (state.trades.some((t) => t.code === code && t.date === date && t.manual)) continue;
+    const snap = { date, ind: meta.ind, chips: meta.chips };
+    const s = { ...sOf(meta, snap), volume_partial: true, market_weak: weakNow };
+    const fills = [];
+    const pend = state.pending[code];
+    if (pend && pend.decided < date) {                               // ① 開盤成交昨晚的掛單
+      const f = R.fill(s, state.positions[code] || null, pend);
+      if (f.pos) state.positions[code] = f.pos; else delete state.positions[code];
+      delete state.pending[code];
+      book(meta, f.records);
+      fills.push(...f.records.map((r) => r.action));
+    }
+    const pos = state.positions[code] || null;
+    if (!pos) s.block_new = R.guardBlock(state.guard, s, th);
+    const a = R.trade(s, pos, th);
+    if (a.exec) {                                                     // ② 目前價格當場成交（防守線不在盤中更新）
+      const r = R.applyExec(pos, { ...a, update: null }, s);
+      if (r.pos) state.positions[code] = r.pos; else delete state.positions[code];
+      if (r.record) { r.record.exec_at = "intraday"; r.record.time = meta.data_time; book(meta, [r.record]); fills.push(a.action); }
+      state.intraday[code] = date;
+    }
+    state.last[code] = { date, action: a.action, confidence: a.confidence, reason: a.reason, trigger: a.trigger,
+      warnings: a.warnings, passed: a.passed, total: a.total, pending: null, filled: fills,
+      intraday: true, time: meta.data_time };
+  }
+}
+
 function run({ watch, snapshots, state, now, manual, history }) {
   const th = watch.thresholds;
   const keep = state && state.manual_resolved;            // 手動紀錄當初決定的日期／價格，重算時沿用
@@ -140,7 +186,7 @@ function run({ watch, snapshots, state, now, manual, history }) {
   };
   for (const date of Object.keys(todo).sort()) {
     const items = todo[date].filter(({ meta }) => {
-      if (state.trades.some((t) => t.code === meta.code && t.date === date)) {   // 這天已經成交過（例如手動新增）
+      if (state.trades.some((t) => t.code === meta.code && t.date === date && (t.manual || t.exec_at === "intraday"))) {   // 這天已經手動新增或盤中成交過
         state.processed[meta.code] = date;
         return false;
       }
@@ -172,6 +218,8 @@ function run({ watch, snapshots, state, now, manual, history }) {
       if (initial) state.backtest.until[code] = date;
     }
   }
+  intradayPhase(state, watch, th, sOf, book, weakOf);
+
   state.updated_at = now;
   delete state.capital;
   state.equity = equityFromHistory(state, history);

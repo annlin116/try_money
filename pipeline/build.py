@@ -57,6 +57,54 @@ def merge(old: list[dict], new: list[dict]) -> list[dict]:
     return [m[k] for k in sorted(m)]
 
 
+# 大盤成交量時間分佈的備援值（2026-12-23 實際資料：10:30 已成交全天 52%，12:30 為 76%，13:25 停止撮合時 93%）
+DEFAULT_VOL_CURVE = {0: 0.0, 5: 0.067, 15: 0.139, 30: 0.235, 60: 0.40, 90: 0.525, 120: 0.59,
+                     150: 0.65, 180: 0.71, 210: 0.76, 240: 0.85, 265: 0.933, 270: 1.0}
+VOL_CURVE_DAYS = 5
+
+
+def _interp_curve(points: dict) -> list[float]:
+    ks = sorted(points)
+    out = []
+    for m in range(271):
+        lo = max(k for k in ks if k <= m)
+        hi = min(k for k in ks if k >= m)
+        out.append(points[lo] if hi == lo else points[lo] + (points[hi] - points[lo]) * (m - lo) / (hi - lo))
+    return out
+
+
+def volume_curve(dates: list[str]) -> tuple[list[float], str]:
+    """最近幾個交易日大盤成交量時間分佈的平均；每天只抓一次存在 cache/volcurve/。抓不到就用備援值。"""
+    d = CACHE / "volcurve"
+    d.mkdir(parents=True, exist_ok=True)
+    curves = []
+    for day in dates[-VOL_CURVE_DAYS:]:
+        p = d / f"{day}.json"
+        c = json.loads(p.read_text("utf-8")) if p.exists() else None
+        if c is None:
+            try:
+                c = tw.market_volume_curve(day)
+            except Exception:  # noqa: BLE001
+                c = None
+            if c:
+                p.write_text(json.dumps(c), "utf-8")
+        if c and len(c) == 271:
+            curves.append(c)
+    for old in sorted(d.glob("*.json"))[:-VOL_CURVE_DAYS * 2]:
+        old.unlink()
+    if not curves:
+        return _interp_curve(DEFAULT_VOL_CURVE), "備援值"
+    return [sum(c[i] for c in curves) / len(curves) for i in range(271)], f"最近 {len(curves)} 個交易日"
+
+
+def volume_fraction(curve: list[float], when: dt.datetime) -> float | None:
+    """台北時間 when 時，通常已經成交全天量的幾成。"""
+    m = (when.hour - 9) * 60 + when.minute
+    if m < 1 or m > 270:
+        return None
+    return max(curve[m], 0.02)
+
+
 def tw_session(now: dt.datetime) -> bool:
     t = now.time()
     return now.weekday() < 5 and dt.time(9, 0) <= t <= dt.time(13, 35)
@@ -122,6 +170,7 @@ def build(now: dt.datetime) -> dict:
 
     # 盤中：用即時報價補今天的暫定 K 棒（不寫進快取）
     intraday_note = None
+    curve = None
     if tw_session(now) and tw_items:
         try:
             quotes = tw.intraday_quotes(tw_items)
@@ -137,6 +186,9 @@ def build(now: dt.datetime) -> dict:
                 rec["data_kind"], rec["data_time"] = "盤中", q["time"]
                 rec["source"] += "＋基本市況報導（盤中）"
             status.append({"source": "證交所盤中報價", "ok": True, "detail": f"{len(quotes)} 檔有成交價"})
+            closed = [b["date"] for b in load_cache(tw_items[0][0]).get("bars", []) if b["date"] < today.isoformat()]
+            curve, curve_src = volume_curve(closed)
+            status.append({"source": "盤中預估量（大盤成交量時間分佈）", "ok": True, "detail": curve_src})
         except Exception as e:  # noqa: BLE001
             intraday_note = str(e)
             status.append({"source": "證交所盤中報價", "ok": False, "detail": intraday_note})
@@ -155,6 +207,14 @@ def build(now: dt.datetime) -> dict:
             rec["volume_unit"] = "股" if rec["market"] == "US" else "張"
             rec["volume_partial"] = rec["data_kind"] == "盤中"
             rec["ind"] = ind.compute_all(bars, vc, vb, srd)
+            # 台股盤中：量比改用「推估全天量」（目前累計量 ÷ 這個時間點通常已成交的比例）
+            if rec["volume_partial"] and rec["market"] != "US" and curve and rec.get("data_time"):
+                t = dt.datetime.fromisoformat(rec["data_time"]).astimezone(TPE)
+                frac = volume_fraction(curve, t)
+                vr = rec["ind"].get("volume_ratio")
+                if frac and vr is not None:
+                    rec["ind"]["volume_frac"] = round(frac, 3)
+                    rec["ind"]["volume_ratio_est"] = round(vr / frac, 2)
         else:
             rec["data_date"], rec["ind"] = None, None
         rec["_all_bars"] = bars            # 回測用完整歷史（美股 2 年）；輸出前拿掉

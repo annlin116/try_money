@@ -64,15 +64,19 @@
     if (P.use_ma) c.push({ key: "ma", label: "均線多頭排列或剛轉強",
       ok: !!ma && (ma.state === "多頭排列" || ma.just_turned_bull),
       miss: ma && ma.state ? `均線${ma.state}` : "均線資料不足" });
-    const partial = s.volume_partial;
-    const burstVol = isNum(i.volume_ratio) && i.volume_ratio >= (th.volume_burst || 1.5);
+    // 盤中：量比用「推估全天量」（目前累計量 ÷ 這個時間點通常已成交的比例）；沒有推估值就等收盤
+    const est = s.volume_partial && P.intraday_est !== false && isNum(i.volume_ratio_est);
+    const partial = s.volume_partial && !est;
+    const vr = est ? i.volume_ratio_est : i.volume_ratio;
+    const vtag = est ? "預估量比" : "量比";
+    const burstVol = isNum(vr) && vr >= (th.volume_burst || 1.5);
     const blackK = P.vol_red && burstVol && i.red === false;   // 只看爆大量的日子；沒有開盤價資料時不擋
     if (P.use_vol) c.push({ key: "vol", label: P.vol_red ? `量比 ≥${P.vol_min}（爆大量要收紅K）` : `量比 ≥${P.vol_min}`,
-      ok: !partial && isNum(i.volume_ratio) && i.volume_ratio >= P.vol_min && !blackK,
+      ok: !partial && isNum(vr) && vr >= P.vol_min && !blackK,
       miss: partial ? "盤中量未完整，收盤再確認量比"
-        : !isNum(i.volume_ratio) ? "量比資料不足"
-        : i.volume_ratio < P.vol_min ? `量比僅 ${i.volume_ratio.toFixed(2)}`
-        : `爆大量 ${i.volume_ratio.toFixed(2)} 倍但收黑K，可能是出貨` });
+        : !isNum(vr) ? "量比資料不足"
+        : vr < P.vol_min ? `${vtag}僅 ${vr.toFixed(2)}`
+        : `爆大量 ${vr.toFixed(2)} 倍但${est ? "目前是黑K" : "收黑K"}，可能是出貨` });
     if (P.use_rsi) c.push({ key: "rsi", label: `RSI ${P.rsi_lo}–${P.rsi_hi}`,
       ok: isNum(i.rsi14) && i.rsi14 >= P.rsi_lo && i.rsi14 <= P.rsi_hi,
       miss: !isNum(i.rsi14) ? "RSI 資料不足" : i.rsi14 > P.rsi_hi ? `RSI ${i.rsi14.toFixed(0)} 偏熱` : `RSI ${i.rsi14.toFixed(0)} 偏弱` });
@@ -180,8 +184,14 @@
     if (ma && isNum(ma.ma5)) out.push(`五日線 ${r2(ma.ma5, d)}`);
     if (ma && ma.state) out.push(`均線${ma.state}${ma.just_turned_bull ? "（剛轉強）" : ""}`);
     if (isNum(i.volume_ratio)) {
-      const tag = s.volume_partial ? "（盤中累計）" : i.volume_ratio >= th.volume_burst ? (i.red === false ? "（爆量收黑）" : "（爆大量）") : "";
-      out.push(`量比 ${i.volume_ratio.toFixed(2)}${tag}`);
+      if (s.volume_partial) {
+        out.push(isNum(i.volume_ratio_est)
+          ? `預估量比 ${i.volume_ratio_est.toFixed(2)}（盤中累計 ${i.volume_ratio.toFixed(2)}，這時間通常已成交全天 ${Math.round((i.volume_frac || 0) * 100)}%）`
+          : `量比 ${i.volume_ratio.toFixed(2)}（盤中累計）`);
+      } else {
+        const tag = i.volume_ratio >= th.volume_burst ? (i.red === false ? "（爆量收黑）" : "（爆大量）") : "";
+        out.push(`量比 ${i.volume_ratio.toFixed(2)}${tag}`);
+      }
     }
     if (isNum(i.rsi14)) out.push(`RSI ${i.rsi14.toFixed(0)}`);
     const ch = s.chips;
@@ -221,7 +231,8 @@
     const below = ml && !ml.above;
     const bear = ma && ma.state === "空頭排列";
     const trap = s.chips && s.chips.trap && s.chips.trap.triggered;
-    const burst = !s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst && i.red !== false;
+    const vrNow = s.volume_partial ? i.volume_ratio_est : i.volume_ratio;
+    const burst = isNum(vrNow) && vrNow >= th.volume_burst && i.red !== false;
     const chipTotal = s.chips && isNum(s.chips.total) ? s.chips.total : null;
     const warnings = [];
     if (trap) warnings.push("假偏多警戒：留意隔天開高倒貨風險");
@@ -473,8 +484,9 @@
     const i = s.ind;
     if (!i) return [];
     const t = [];
-    if (!s.volume_partial && isNum(i.volume_ratio) && i.volume_ratio >= th.volume_burst)
-      t.push({ cls: "warn", text: i.red === false ? `爆量收黑 ${i.volume_ratio.toFixed(1)} 倍，小心出貨` : `爆大量收紅 ${i.volume_ratio.toFixed(1)} 倍` });
+    const vx = s.volume_partial ? i.volume_ratio_est : i.volume_ratio, pre = s.volume_partial ? "預估" : "";
+    if (isNum(vx) && vx >= th.volume_burst)
+      t.push({ cls: "warn", text: i.red === false ? `${pre}爆量收黑 ${vx.toFixed(1)} 倍，小心出貨` : `${pre}爆大量收紅 ${vx.toFixed(1)} 倍` });
     const ml = i.month_line;
     if (ml && ml.just_reclaimed) t.push({ cls: "up", text: "剛站上月線" });
     if (ml && ml.just_broke) t.push({ cls: "down", text: "剛跌破月線" });

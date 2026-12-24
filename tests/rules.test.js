@@ -293,7 +293,7 @@ test("美股加碼、減碼各 1 股；部位不大於減碼量就不減碼", ()
 
 test("帳本版本不同 → 整本重新回測", () => {
   const st = SIM.run({ watch: MUW, snapshots: MUS, state: { version: 1, positions: { MU: { shares: 4 } }, trades: [], rounds: [], last: {}, processed: { MU: "2026-12-18" } }, now: "t", manual: [ADD] });
-  assert.equal(st.version, 8);
+  assert.equal(st.version, 9);
   assert.equal(st.trades.find((t) => t.manual_id === "m1").shares, 2);
 });
 
@@ -586,4 +586,50 @@ test("回測：冷卻期會擋掉虧損出場後的重新買進", () => {
   const off = run({ cool_stock_days: 0 }), on = run({ cool_stock_days: 5 });
   assert.ok(off.trades.filter((t) => t.action === "買進").length >= 2);
   assert.equal(on.trades.filter((t) => t.action === "買進").length, 1);
+});
+
+// ---- 台股盤中成交 ----
+const TWW = (live) => ({ thresholds: TH, generated_at: "2026-12-24T10:31+08:00", stocks: [
+  { code: "2330", name: "台積電", type: "台股個股", market: "TWSE", ...live }] });
+const snapTW = (d, c, extra = {}) => ({ date: d, ind: { ...stock().ind, close: c, open: c, ...extra }, chips: { applicable: true, total: 20, trap: { triggered: false } } });
+
+test("盤中：跌破防守線用目前價格當場賣出；同一天之後的盤中和晚上都不再交易", () => {
+  const base = { version: 9, positions: { "2330": { ...POS, stop: 104, entry_date: "2026-12-10" } }, trades: [], rounds: [], last: {}, processed: { "2330": "2026-12-23" }, pending: {} };
+  const live = (px, t) => ({ data_kind: "盤中", data_date: "2026-12-24", data_time: `2026-12-24T${t}+08:00`, ind: { ...stock().ind, close: px, open: 105 }, chips: { applicable: true, total: 20 } });
+  let st = SIM.run({ watch: TWW(live(103, "10:31")), snapshots: { "2330": [] }, state: base, now: "t1", manual: [] });
+  assert.equal(st.trades.length, 1);
+  assert.equal(st.trades[0].action, "賣出");
+  assert.equal(st.trades[0].price, 103);
+  assert.equal(st.trades[0].exec_at, "intraday");
+  assert.equal(st.positions["2330"], undefined);
+  assert.equal(st.last["2330"].intraday, true);
+  st = SIM.run({ watch: TWW(live(108, "12:31")), snapshots: { "2330": [] }, state: st, now: "t2", manual: [] });   // 中午漲回、全部符合也不買回
+  assert.equal(st.trades.length, 1);
+  st = SIM.run({ watch: TWW({ data_kind: "收盤", data_date: "2026-12-24" }), snapshots: { "2330": [snapTW("2026-12-24", 108)] }, state: st, now: "t3", manual: [] });
+  assert.equal(st.trades.length, 1);                 // 晚上也不再判斷這一天
+  assert.equal(st.processed["2330"], "2026-12-24");
+});
+
+test("盤中：昨晚的掛單用今天開盤價成交，晚上照常用收盤判斷", () => {
+  const base = { version: 9, positions: {}, trades: [], rounds: [], last: {}, processed: { "2330": "2026-12-23" },
+    pending: { "2330": { decided: "2026-12-23", action: "買進", why: "x", exec: { type: "buy", shares: 1000 }, costs: { fees: false }, atr: 2 } } };
+  const live = { data_kind: "盤中", data_date: "2026-12-24", data_time: "2026-12-24T10:31+08:00",
+    ind: { ...stock().ind, close: 107, open: 106, volume_ratio: 0.3, volume_ratio_est: 0.6, volume_frac: 0.52 }, chips: { applicable: true, total: 20 } };
+  let st = SIM.run({ watch: TWW(live), snapshots: { "2330": [] }, state: base, now: "t1", manual: [] });
+  assert.equal(st.trades.length, 1);
+  assert.equal(st.trades[0].price, 106);
+  assert.equal(st.trades[0].exec_at, "open");
+  assert.equal(st.pending["2330"], undefined);
+  assert.deepEqual(st.last["2330"].filled, ["買進"]);
+  st = SIM.run({ watch: TWW({ data_kind: "收盤", data_date: "2026-12-24" }), snapshots: { "2330": [snapTW("2026-12-24", 99, { ma: { ...stock().ind.ma, ma5: 104 } })] }, state: st, now: "t2", manual: [] });
+  assert.equal(st.trades.length, 1);                 // 進場當天不賣
+  assert.equal(st.last["2330"].intraday, undefined);   // 晚上是收盤判斷
+  assert.ok(st.positions["2330"]);
+});
+
+test("盤中：預估量比夠就能買（盤中累計量本身還不夠）", () => {
+  const s = stock({ volume_partial: true, ind: { volume_ratio: 0.7, volume_ratio_est: 1.35, volume_frac: 0.52 } });
+  assert.equal(R.trade(s, null, TH).action, "買進");
+  assert.notEqual(R.trade(stock({ volume_partial: true, ind: { volume_ratio: 0.7 } }), null, TH).action, "買進");   // 沒有預估值就等收盤
+  assert.notEqual(R.trade(stock({ volume_partial: true, ind: { volume_ratio: 0.5, volume_ratio_est: 0.96 } }), null, TH).action, "買進");
 });

@@ -100,10 +100,14 @@ def test_intraday_provisional_bar(tmp_path, monkeypatch):
     monkeypatch.setattr(tw, "intraday_quotes", lambda items: {
         "2330": {"price": 999.0, "open": 990.0, "high": 1001.0, "low": 985.0, "volume": 500,
                  "prev_close": 980.0, "time": f"{today}T11:00+08:00", "date": today.isoformat()}})
+    monkeypatch.setattr(tw, "market_volume_curve", lambda d: None)   # 抓不到 → 用備援的時間分佈
     now = dt.datetime.combine(today, dt.time(11, 0), tzinfo=TPE)
     data = build.build(now)
     s = {x["code"]: x for x in data["stocks"]}["2330"]
     assert s["data_kind"] == "盤中" and s["volume_partial"] and math.isclose(s["ind"]["close"], 999.0)
+    # 11:00 通常已成交全天的 59%：預估量比＝目前量比 ÷ 0.59
+    assert math.isclose(s["ind"]["volume_frac"], 0.59, abs_tol=0.005)
+    assert math.isclose(s["ind"]["volume_ratio_est"], s["ind"]["volume_ratio"] / s["ind"]["volume_frac"], rel_tol=0.02)
     # 快取不能被盤中暫定 K 棒污染
     assert build.load_cache("2330")["bars"][-1]["date"] != today.isoformat()
 
@@ -182,3 +186,60 @@ def test_backfill_check_uses_dates_not_bar_count():
     assert build.has_backfill(bars, today)
     assert not build.has_backfill([{"date": "2025-12-01"}] * 900, today)   # 根數夠但沒補到三年前
     assert not build.has_backfill([], today)
+
+
+def test_market_volume_curve_parsing(monkeypatch):
+    """證交所每 5 秒累計成交量 → 每分鐘累計比例：10:30 那一分鐘取 10:30:00 以前最後一筆。"""
+    rows = [["09:00:00", "0", "0", "0", "0", "0", "0", "0"], ["09:30:00", "0", "0", "0", "0", "0", "250", "0"],
+            ["10:30:00", "0", "0", "0", "0", "0", "520", "0"], ["10:30:05", "0", "0", "0", "0", "0", "530", "0"],
+            ["13:25:00", "0", "0", "0", "0", "0", "930", "0"], ["13:30:00", "0", "0", "0", "0", "0", "1,000", "0"]]
+    monkeypatch.setattr(tw, "get_json", lambda url, params: {"stat": "OK", "fields": ["時間", "a", "b", "c", "d", "累積成交筆數", "累積成交數量", "累積成交金額"], "data": rows})
+    c = tw.market_volume_curve("2026-12-23")
+    assert len(c) == 271 and c[0] == 0 and c[30] == 0.25 and c[90] == 0.52 and c[91] == 0.53 and c[265] == 0.93 and c[270] == 1.0
+
+
+def test_intraday_price_fallback(monkeypatch):
+    """盤中成交價是「-」時，用最近成交價或買賣中間價，不要整檔漏掉。"""
+    import time
+    ts = int(time.time() * 1000)
+    monkeypatch.setattr(tw, "get_json", lambda url, params: {"msgArray": [
+        {"c": "2330", "z": "-", "pz": "1005.00", "o": "1000", "h": "1010", "l": "995", "v": "100", "y": "990", "tlong": str(ts)},
+        {"c": "2454", "z": "-", "b": "1500.00_1495.00_", "a": "1505.00_1510.00_", "o": "1490", "h": "1510", "l": "1480", "v": "50", "y": "1480", "tlong": str(ts)},
+        {"c": "3037", "z": "-", "o": "-", "tlong": str(ts)}]})
+    q = tw.intraday_quotes([("2330", "TWSE"), ("2454", "TWSE"), ("3037", "TWSE")])
+    assert q["2330"]["price"] == 1005.0 and q["2454"]["price"] == 1502.5 and "3037" not in q
+
+
+def test_us_merges_recent_days_and_fills_missing_volume(monkeypatch):
+    """Yahoo 5y 少了最新一天、5d 有但成交量是空的 → 用即時成交量補上，不能漏掉這天。"""
+    import sys
+    import types
+
+    import pandas as pd
+
+    from pipeline import us
+
+    def frame(rows):
+        idx = pd.DatetimeIndex([pd.Timestamp(d, tz="America/New_York") for d, *_ in rows])
+        return pd.DataFrame([{"Open": o, "High": h, "Low": l, "Close": c, "Volume": v} for _, o, h, l, c, v in rows], index=idx)
+
+    long = frame([("2026-12-19", 1, 2, 1, 2, 100), ("2026-12-22", 2, 3, 2, 3, 200)])
+    short = frame([("2026-12-22", 2, 3, 2, 3, 200), ("2026-12-23", 3, 4, 3, 3.5, float("nan"))])
+
+    class T:
+        fast_info = {"lastVolume": 777}
+
+        def __init__(self, sym):
+            pass
+
+        def history(self, period, interval, auto_adjust):
+            return short if period == "5d" else long
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=T))
+    bars = us.fetch_history("MU", "5y")
+    assert [b["date"] for b in bars] == ["2026-12-19", "2026-12-22", "2026-12-23"]
+    assert bars[-1]["volume"] == 777 and bars[-1]["open"] == 3
+
+    T.fast_info = {}
+    bars = us.fetch_history("MU", "5y")
+    assert bars[-1]["date"] == "2026-12-22"     # 沒有成交量就先不算這天

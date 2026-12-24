@@ -14,6 +14,7 @@ TWSE_DAY = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 TPEX_DAY_NEW = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
 TPEX_DAY_OLD = "https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php"
 MIS = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+MI_5MINS = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_5MINS"   # 大盤每 5 秒累計委託成交統計
 
 
 def num(s):
@@ -141,6 +142,13 @@ def intraday_quotes(items: list[tuple[str, str]]) -> dict:
     for q in j.get("msgArray", []):
         z = num(q.get("z"))
         if z is None:
+            # 這一刻剛好沒有成交時 z 會是「-」：改用最近一筆成交價，再不行用最佳買賣價的中間值
+            z = num(q.get("pz"))
+        if z is None:
+            bid = num((q.get("b") or "").split("_")[0])
+            ask = num((q.get("a") or "").split("_")[0])
+            z = round((bid + ask) / 2, 2) if bid and ask else (bid or ask)
+        if z is None:
             continue
         ts = int(q.get("tlong", 0)) / 1000
         t = dt.datetime.fromtimestamp(ts, dt.timezone(dt.timedelta(hours=8))) if ts else None
@@ -151,4 +159,31 @@ def intraday_quotes(items: list[tuple[str, str]]) -> dict:
             "time": t.isoformat(timespec="minutes") if t else None,
             "date": t.date().isoformat() if t else None,
         }
+    return out
+
+
+def market_volume_curve(date: str) -> list[float] | None:
+    """某一天大盤的成交量時間分佈：回傳 271 個數字，第 i 個是 09:00 後第 i 分鐘「累計成交量 ÷ 全天成交量」。
+    用來推估盤中的全天量（和 XQ 內建預估量同一個做法：依過去每分鐘的成交量分佈比重，從當下累計量推算）。"""
+    j = get_json(MI_5MINS, {"date": date.replace("-", ""), "response": "json"})
+    rows = j.get("data") or []
+    if j.get("stat") != "OK" or not rows:
+        return None
+    fi = (j.get("fields") or []).index("累積成交數量") if "累積成交數量" in (j.get("fields") or []) else 6
+    pts = []
+    for r in rows:
+        h, m, sec = (int(x) for x in r[0].split(":"))
+        v = num(r[fi])
+        if v is not None:
+            pts.append(((h - 9) * 60 + m + sec / 60, v))
+    total = pts[-1][1] if pts else 0
+    if not total:
+        return None
+    out, k, last = [], 0, 0.0
+    for minute in range(271):
+        while k < len(pts) and pts[k][0] <= minute:
+            last = pts[k][1]
+            k += 1
+        out.append(round(last / total, 4))
+    out[-1] = 1.0
     return out
